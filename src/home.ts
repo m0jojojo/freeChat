@@ -9,7 +9,7 @@ import { esc, page, type Role } from "./admin";
 import { barRow, CHART_JS, lineChart } from "./charts";
 import { agoLong, RANGE_LABEL, RANGES, type Range } from "./dashboard";
 import * as db from "./db";
-import { recentProblems } from "./health";
+import { latestProblems } from "./health";
 import type { Env } from "./setter";
 import { icon } from "./theme";
 
@@ -64,7 +64,7 @@ function delta(cur: number | null, prev: number | null | undefined, kind: "count
   return `<small class="${d > 0 ? "up" : "down"}">${icon(d > 0 ? "up" : "down", 12, 2.4)}${d > 0 ? "+" : ""}${d}${kind === "pts" ? " pts" : "%"}</small>`;
 }
 
-export async function homePage(env: Env, who: Role, range: Range, now: number, tzMin = 0): Promise<Response> {
+export async function overviewPage(env: Env, who: Role, range: Range, now: number, tzMin = 0): Promise<Response> {
   const D = env.DB;
   const w = homeWindow(range, now, tzMin);
   const one = async <T>(sql: string, ...binds: unknown[]) => (await D.prepare(sql).bind(...binds).first<T>()) as T;
@@ -159,7 +159,7 @@ export async function homePage(env: Env, who: Role, range: Range, now: number, t
 
   const contacts = (await one<{ n: number }>(`SELECT COUNT(*) AS n FROM leads l WHERE ?1 = ?1 AND ${SCOPE}`, 0, who)).n;
   const open = (await one<{ n: number }>(`SELECT COUNT(*) AS n FROM leads l WHERE l.last_inbound_at > ?1 AND ${SCOPE}`, now - db.WINDOW_MS, who)).n;
-  const problems = who === "admin" ? await recentProblems(D, now - DAY) : [];
+  const problems = who === "admin" ? await latestProblems(D, now - DAY) : [];
 
   const label = RANGE_LABEL[range];
   const stat = (name: string, value: string, sub: string) => `<div class="stat"><div class="lbl">${name}</div><b>${value}</b>${sub}</div>`;

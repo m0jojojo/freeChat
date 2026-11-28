@@ -20,7 +20,7 @@ interface Row {
   tags: string | null;
 }
 
-export async function contactsPage(env: Env, who: Role, q: URLSearchParams): Promise<Response> {
+export async function peoplePage(env: Env, who: Role, q: URLSearchParams): Promise<Response> {
   const search = (q.get("q") ?? "").trim().replace(/^@/, "").slice(0, 60);
   const tag = (q.get("tag") ?? "").trim().toLowerCase().slice(0, 40);
   const pageNo = Math.max(1, Math.floor(Number(q.get("page")) || 1));

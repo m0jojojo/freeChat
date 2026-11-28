@@ -6,11 +6,11 @@ import { makeD1 } from "./d1shim";
 vi.mock("../src/brain", async (orig) => ({ ...(await orig<typeof import("../src/brain")>()), decide: vi.fn() }));
 
 import { lockNextPost, NEXT_POST, type Trigger } from "../src/comments";
-import { syncComments } from "../src/comment_sync";
-import { editorGraph } from "../src/graph";
+import { pullComments } from "../src/comment_sync";
+import { draftGraph } from "../src/graph";
 import * as db from "../src/db";
-import { ORIGIN, runDueFlows } from "../src/flows";
-import { graphStats, loadGraph, sanitize, validate, type Graph } from "../src/graph";
+import { ORIGIN, processDueFlows } from "../src/flows";
+import { flowGraphStats, readGraph, sanitize, validate, type Graph } from "../src/graph";
 import worker from "../src/index";
 import { hmacHex } from "../src/meta";
 import type { Env } from "../src/setter";
@@ -124,7 +124,7 @@ describe("migrating the linear builder's automations", () => {
     const s3 = await step(2, "message", "", "'ignored'"); // an empty card the old runtime skipped
     const s4 = await step(3, "message", "did u check it?");
 
-    const g = await loadGraph(env.DB, (await getT(env, t!.id))!);
+    const g = await readGraph(env.DB, (await getT(env, t!.id))!);
     expect(g.trigger).toEqual({ source: "comment", keyword: "whop", media_id: "reel1", public_reply: "sent!" });
     expect(g.nodes.map((n) => [n.id, n.kind, n.data])).toEqual([
       ["trigger", "trigger", {}],
@@ -139,7 +139,7 @@ describe("migrating the linear builder's automations", () => {
       [`trigger.next>m0`, `m0.q0>m0q0`, `m0.nx>s${s1}`, `s${s1}.next>s${s2}`, `s${s2}.next>s${s3}`, `s${s3}.next>s${s4}`].sort(),
     );
     // Loading again (or a second webhook racing) doesn't build it twice.
-    await loadGraph(env.DB, (await getT(env, t!.id))!);
+    await readGraph(env.DB, (await getT(env, t!.id))!);
     expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM flow_nodes WHERE trigger_id = ?1`).bind(t!.id).first<{ n: number }>())?.n).toBe(7);
   });
 
@@ -149,7 +149,7 @@ describe("migrating the linear builder's automations", () => {
     const delay = await env.DB.prepare(`INSERT INTO flow_steps (trigger_id, position, kind, delay_s) VALUES (?1, 0, 'delay', 60) RETURNING id`).bind(t!.id).first<{ id: number }>();
     await env.DB.prepare(`INSERT INTO flow_steps (trigger_id, position, kind, text) VALUES (?1, 1, 'message', 'still there?')`).bind(t!.id).run();
     // What the live DB holds from before: a first message that was tapped, and a delay waiting on the cron.
-    await db.recordInbound(env.DB, { subscriber_id: LEAD, username: "lead", first_name: null, text: "whop", mid: "m1" }, Date.now());
+    await db.storeInbound(env.DB, { subscriber_id: LEAD, username: "lead", first_name: null, text: "whop", mid: "m1" }, Date.now());
     await env.DB.prepare(`INSERT INTO flow_sends (trigger_id, step_id, subscriber_id, status, mid, tapped_at, created_at) VALUES (?1, NULL, ?2, 'sent', 'o1', 5, 1)`).bind(t!.id, LEAD).run();
     const last = await env.DB.prepare(`SELECT MAX(id) AS id FROM messages`).first<{ id: number }>();
     await env.DB.prepare(`INSERT INTO flow_runs (trigger_id, subscriber_id, after_position, after_msg_id, run_at, created_at) VALUES (?1, ?2, 0, ?3, 0, 0)`)
@@ -168,9 +168,9 @@ describe("migrating the linear builder's automations", () => {
     expect(sends()).toHaveLength(0);
     // The waiting delay continues into the graph. (m2 was a lead message after it, so move the marker past it.)
     await env.DB.prepare(`UPDATE flow_runs SET after_msg_id = 1e9`).run();
-    await runDueFlows(env, Date.now());
+    await processDueFlows(env, Date.now());
     expect(sent()).toEqual([{ text: "still there?" }]);
-    const stats = await graphStats(env.DB, t!.id);
+    const stats = await flowGraphStats(env.DB, t!.id);
     expect(stats.trigger.sent).toBe(1);
     expect(stats.m0).toMatchObject({ sent: 1, clicked: 1, ports: { nx: 1 } });
   });
@@ -272,7 +272,7 @@ describe("the canvas: draft, publish, branching runs", () => {
     const click = await worker.fetch(new Request(`${ORIGIN}/f/1/site`), env, ctx);
     expect(click.headers.get("Location")).toBe(LINK);
 
-    const stats = await graphStats(env.DB, id);
+    const stats = await flowGraphStats(env.DB, id);
     expect(stats.trigger.sent).toBe(1);
     expect(stats.m1).toMatchObject({ sent: 1, clicked: 1, ports: { yt: 1, ai: 1, site: 1 } });
     expect(stats.c1.ports).toEqual({ yes: 1 });
@@ -433,10 +433,10 @@ describe("stats", () => {
     const mid = (await env.DB.prepare(`SELECT mid FROM flow_sends WHERE subscriber_id = '111'`).first<{ mid: string }>())!.mid;
     const read = (from: string, m: string, to = ME) => ({ object: "instagram", entry: [{ id: ME, time: 1, messaging: [{ sender: { id: from }, recipient: { id: to }, timestamp: ++at, read: { mid: m } }] }] });
     await post(env, read(ME, mid, "111")); // The owner reading the thread themselves: not the lead
-    expect((await graphStats(env.DB, id)).m1.opened).toBe(0);
+    expect((await flowGraphStats(env.DB, id)).m1.opened).toBe(0);
     await post(env, read("111", mid));
     await post(env, read("111", mid)); // retry
-    const stats = await graphStats(env.DB, id);
+    const stats = await flowGraphStats(env.DB, id);
     expect(stats.m1).toMatchObject({ sent: 2, opened: 1 });
     expect((await env.DB.prepare(`SELECT subscriber_id FROM flow_sends WHERE seen_at IS NOT NULL`).all()).results).toEqual([{ subscriber_id: "111" }]);
     // Reconnecting subscribes the account to read receipts too.
@@ -456,7 +456,7 @@ describe("stats", () => {
     };
     await backfill();
     await backfill();
-    const stats = await graphStats(env.DB, t!.id);
+    const stats = await flowGraphStats(env.DB, t!.id);
     expect(stats.trigger.sent).toBe(1);
     expect(stats.m0.sent).toBe(1);
     // It ran for 111 already, so a new comment doesn't DM them twice.
@@ -469,7 +469,7 @@ describe("stats", () => {
     const id = await newAutomation(env, "comment");
     await api(env, `/admin/flows/${id}/publish`, { graph: JSON.parse((await getT(env, id))!.draft!) });
     // An unpublished edit: the test runs it.
-    const g = (await getT(env, id))!.draft ? JSON.parse((await getT(env, id))!.draft!) : await editorGraph(env.DB, (await getT(env, id))!);
+    const g = (await getT(env, id))!.draft ? JSON.parse((await getT(env, id))!.draft!) : await draftGraph(env.DB, (await getT(env, id))!);
     g.nodes.find((n: any) => n.id === "m1").data.bubbles[0].text = "edited, not published yet";
     const res = await api(env, `/admin/flows/${id}/test`, { graph: g });
     const { code, comment: isComment } = (await res.json()) as { code: string; comment: boolean };
@@ -569,7 +569,7 @@ describe("Next Post or Reel", () => {
     const env = await connected();
     await armed(env);
     await db.setSetting(env.DB, "comments_watermark", String(Date.now() - 60_000));
-    await syncComments(env, Date.now());
+    await pullComments(env, Date.now());
     expect(calls.some((c) => c.url.includes(`/${NEXT_POST}/`))).toBe(false);
   });
 
@@ -705,7 +705,7 @@ describe("more than one trigger on an automation", () => {
     expect(textOf(sent().at(-1))).toBe("here's the style skill");
     const via = (await env.DB.prepare(`SELECT subscriber_id, via FROM flow_starts WHERE trigger_id = ?1 ORDER BY subscriber_id`).bind(id).all()).results;
     expect(via).toEqual([{ subscriber_id: "702", via: "d1" }, { subscriber_id: LEAD, via: "main" }]);
-    expect((await graphStats(env.DB, id)).trigger.sent).toBe(2);
+    expect((await flowGraphStats(env.DB, id)).trigger.sent).toBe(2);
 
     // The list: one line per trigger with its own runs; the automation's total on top.
     const page = await (await get(env, "/admin/automations")).text();

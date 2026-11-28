@@ -177,7 +177,7 @@ export async function tagLeads(d1: D1Database, leads: string[], now: number): Pr
 }
 
 // Cron: a few roster pages every 10 minutes, cycling active then churned (a full lap takes a few hours), then matching.
-export async function syncRoster(env: Env, now: number): Promise<void> {
+export async function pullRoster(env: Env, now: number): Promise<void> {
   if (!env.SKOOL_AUTH_TOKEN) return;
   const last = Number((await db.getSetting(env.DB, "roster_at")) ?? 0);
   if (now - last < EVERY_MS) return;

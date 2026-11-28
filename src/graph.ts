@@ -3,7 +3,7 @@
 // Next Step plus one per next-step button and quick reply, so taps branch; Condition has yes/no, Randomizer one per
 // variant. The published graph lives in flow_nodes / flow_edges; the editor autosaves a draft as JSON on the
 // triggers row and Publish copies it over. Automations from the old linear builder are converted the first time
-// they're loaded (ensureGraph), with ids the migration SQL also uses: m0 = first message, s<step id> = each step.
+// they're loaded (requireGraph), with ids the migration SQL also uses: m0 = first message, s<step id> = each step.
 
 import type { Trigger } from "./comments";
 
@@ -212,7 +212,7 @@ function cleanTrigger(t: any, fallback: TriggerCfg): TriggerCfg {
 }
 
 // The automation's triggers as the runtime matches them: the main one first, then the extras.
-export function triggersOf(t: Pick<Trigger, "source" | "keyword" | "media_id" | "public_reply" | "more">): ExtraTrigger[] {
+export function triggerListOf(t: Pick<Trigger, "source" | "keyword" | "media_id" | "public_reply" | "more">): ExtraTrigger[] {
   return [{ ...triggerCfg(t), id: "main" }, ...moreOf(t)];
 }
 export function moreOf(t: Pick<Trigger, "more">): ExtraTrigger[] {
@@ -289,7 +289,7 @@ export function legacyQuickReplies(lines: string | null): { title: string; targe
 
 // The same automation as a graph. `resolve` turns a quick reply's "> automation name" into its id (0 = none, the
 // AI answers that tap, as before). Empty steps were skipped by the old runtime; here they pass straight through.
-export async function legacyGraph(t: Trigger, steps: LegacyStep[], resolve: (name: string) => Promise<number>): Promise<Graph> {
+export async function oldGraph(t: Trigger, steps: LegacyStep[], resolve: (name: string) => Promise<number>): Promise<Graph> {
   const nodes: Node[] = [{ id: "trigger", kind: "trigger", x: 0, y: 0, data: {} }];
   const edges: Edge[] = [];
   let prev = { id: "trigger", port: "next" };
@@ -353,11 +353,11 @@ const insertStmts = (d: D1Database, id: number, g: Graph, orIgnore = false) => [
 const norm = (k: string) => k.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 export const dmWords = (triggers: TriggerCfg[]): string[] =>
   triggers.filter((x) => x.source === "dm").flatMap((x) => x.keyword.split(",").map(norm)).filter((k) => k && k !== "*");
-export async function dmKeywordOwner(d: D1Database, exceptId: number, words: string[]): Promise<{ t: Trigger; word: string } | null> {
+export async function dmKeywordHolder(d: D1Database, exceptId: number, words: string[]): Promise<{ t: Trigger; word: string } | null> {
   if (!words.length) return null;
   const { results } = await d.prepare(`SELECT * FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND id != ?1 ORDER BY id`).bind(exceptId).all<Trigger>();
   for (const t of results) {
-    const theirs = new Set(dmWords(triggersOf(t)));
+    const theirs = new Set(dmWords(triggerListOf(t)));
     const word = words.find((w) => theirs.has(w));
     if (word) return { t, word };
   }
@@ -366,16 +366,16 @@ export async function dmKeywordOwner(d: D1Database, exceptId: number, words: str
 
 // Builds the graph of an automation that doesn't have one yet (made by the old builder or the old /admin/triggers
 // form). Deterministic ids + INSERT OR IGNORE, so two webhooks racing on the same automation end up with one graph.
-export async function ensureGraph(d: D1Database, t: Trigger): Promise<void> {
+export async function requireGraph(d: D1Database, t: Trigger): Promise<void> {
   const has = await d.prepare(`SELECT 1 FROM flow_nodes WHERE trigger_id = ?1 LIMIT 1`).bind(t.id).first();
   if (has) return;
   const { results: steps } = await d.prepare(`SELECT * FROM flow_steps WHERE trigger_id = ?1 ORDER BY position`).bind(t.id).all<LegacyStep>();
-  const g = await legacyGraph(t, steps, (name) => findByName(d, name));
+  const g = await oldGraph(t, steps, (name) => findByName(d, name));
   await d.batch(insertStmts(d, t.id, g, true));
 }
 
-export async function loadGraph(d: D1Database, t: Trigger): Promise<Graph> {
-  await ensureGraph(d, t);
+export async function readGraph(d: D1Database, t: Trigger): Promise<Graph> {
+  await requireGraph(d, t);
   const { results: nodes } = await d
     .prepare(`SELECT id, kind, data, x, y FROM flow_nodes WHERE trigger_id = ?1 ORDER BY rowid`)
     .bind(t.id)
@@ -390,7 +390,7 @@ export async function loadGraph(d: D1Database, t: Trigger): Promise<Graph> {
 }
 
 // What the editor opens: the autosaved draft if there is one, else the live graph.
-export async function editorGraph(d: D1Database, t: Trigger & { draft?: string | null }): Promise<Graph> {
+export async function draftGraph(d: D1Database, t: Trigger & { draft?: string | null }): Promise<Graph> {
   if (t.draft) {
     try {
       return sanitize(JSON.parse(t.draft), triggerCfg(t));
@@ -398,7 +398,7 @@ export async function editorGraph(d: D1Database, t: Trigger & { draft?: string |
       /* a broken draft falls back to what's live */
     }
   }
-  return loadGraph(d, t);
+  return readGraph(d, t);
 }
 
 // The first message's text, kept in triggers.dm for anything still reading the old column.
@@ -438,8 +438,8 @@ export async function publish(d: D1Database, id: number, g: Graph, now: number):
 }
 
 // Copies an automation's live graph and draft under another automation (Duplicate).
-export async function copyGraph(d: D1Database, from: Trigger, to: number): Promise<void> {
-  await d.batch(insertStmts(d, to, await loadGraph(d, from)));
+export async function cloneGraph(d: D1Database, from: Trigger, to: number): Promise<void> {
+  await d.batch(insertStmts(d, to, await readGraph(d, from)));
 }
 
 // ---------- stats on the canvas ----------
@@ -453,7 +453,7 @@ export interface NodeStats {
   passed?: number;
 }
 
-export async function graphStats(d: D1Database, id: number): Promise<Record<string, NodeStats>> {
+export async function flowGraphStats(d: D1Database, id: number): Promise<Record<string, NodeStats>> {
   const out: Record<string, NodeStats> = {};
   const at = (n: string) => (out[n] ??= {});
   const runs = await d.prepare(`SELECT COUNT(*) AS n FROM flow_starts WHERE trigger_id = ?1 AND status = 'sent'`).bind(id).first<{ n: number }>();

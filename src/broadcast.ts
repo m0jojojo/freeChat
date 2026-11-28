@@ -15,7 +15,7 @@
 // a minute's sends fail. `scripts/fc.mjs broadcast` sets these up.
 
 import * as db from "./db";
-import { startFlow } from "./flows";
+import { beginFlow } from "./flows";
 import { alert, logError } from "./health";
 import type { Env } from "./setter";
 
@@ -75,7 +75,7 @@ async function stop(env: Env, id: number, status: "paused" | "done", note: strin
   await alert(env, `broadcast:${id}`, `broadcast #${id} ${status}`, note, now, 0);
 }
 
-export async function runBroadcasts(env: Env, now: number): Promise<void> {
+export async function processBroadcasts(env: Env, now: number): Promise<void> {
   const { results } = await env.DB.prepare(`SELECT key, value FROM settings WHERE key LIKE 'broadcast:%'`).all<{ key: string; value: string }>();
   const token = await db.getSetting(env.DB, "ig_token");
   for (const row of results) {
@@ -107,7 +107,7 @@ export async function runBroadcasts(env: Env, now: number): Promise<void> {
     let failed = 0;
     for (const { subscriber_id } of picks) {
       try {
-        await startFlow(env, token, id, subscriber_id, Date.now(), null, null, false); // a rate limit pauses it (below)
+        await beginFlow(env, token, id, subscriber_id, Date.now(), null, null, false); // a rate limit pauses it (below)
       } catch (e) {
         failed++;
         await logError(env.DB, "broadcast", `#${id} ${subscriber_id}`, e, now);

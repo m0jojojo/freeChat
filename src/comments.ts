@@ -3,9 +3,9 @@
 
 import { isTest } from "./db";
 import { alert, DB_BLIP, logError } from "./health";
-import { recordBot, startCommentFlow } from "./flows";
-import { dmKeywordOwner, dmWords, MAX_TRIGGERS, moreOf, type ExtraTrigger } from "./graph";
-import { metaHeld, recentMedia, replyToComment, type MetaComment } from "./meta";
+import { storeBot, beginCommentFlow } from "./flows";
+import { dmKeywordHolder, dmWords, MAX_TRIGGERS, moreOf, type ExtraTrigger } from "./graph";
+import { metaPaused, recentMedia, answerComment, type MetaComment } from "./meta";
 import { pace, type Env } from "./setter";
 
 export interface Trigger {
@@ -70,7 +70,7 @@ export function matches(keyword: string, comment: string): boolean {
 }
 
 // Post-specific triggers win over account-wide ones; oldest first within each.
-export async function findTrigger(db: D1Database, c: MetaComment): Promise<Trigger | null> {
+export async function lookupTrigger(db: D1Database, c: MetaComment): Promise<Trigger | null> {
   const { results } = await db
     .prepare(`SELECT * FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND source = 'comment' AND (media_id IS NULL OR media_id = ?1) ORDER BY media_id IS NULL, id`)
     .bind(c.media_id)
@@ -130,9 +130,9 @@ async function sentLastHour(db: D1Database, now: number): Promise<number> {
 }
 
 // A comment is saved as 'new' and only becomes 'ignored' once nothing matched it. If the database restarts in between
-// (Cloudflare resets it when a query runs out of CPU), it stays 'new' and drainComments finishes it: Instagram's retry
+// (Cloudflare resets it when a query runs out of CPU), it stays 'new' and flushCommentQueue finishes it: Instagram's retry
 // and the backfill would both find it saved and skip it.
-export async function handleComment(db: D1Database, token: string | null, skoolLink: string, c: MetaComment, now: number): Promise<void> {
+export async function onComment(db: D1Database, token: string | null, skoolLink: string, c: MetaComment, now: number): Promise<void> {
   const ins = await db
     .prepare(
       `INSERT OR IGNORE INTO comments (comment_id, subscriber_id, username, media_id, text, status, created_at)
@@ -146,7 +146,7 @@ export async function handleComment(db: D1Database, token: string | null, skoolL
 
 async function matchComment(db: D1Database, token: string | null, skoolLink: string, c: MetaComment, now: number): Promise<void> {
   await lockNextPost(db, token, now, c.media_id).catch((e) => logError(db, "next post lock", c.media_id, e, now));
-  const trigger = await findTrigger(db, c);
+  const trigger = await lookupTrigger(db, c);
   if (!trigger) {
     await db.prepare(`UPDATE comments SET status = 'ignored' WHERE comment_id = ?1`).bind(c.comment_id).run();
     return;
@@ -174,7 +174,7 @@ async function sendCommentDm(db: D1Database, token: string | null, skoolLink: st
     if (!token) throw new Error("instagram not connected: open /auth/start");
     // The flow's first message is the private reply (buttons and quick replies ride along, see flows.ts). Only a
     // tap or a reply opens the 24h window, so the rest of the flow waits for that.
-    const sent = await startCommentFlow({ DB: db, SKOOL_LINK: skoolLink }, token, trigger, c.comment_id, c.lead_id, c.text, now);
+    const sent = await beginCommentFlow({ DB: db, SKOOL_LINK: skoolLink }, token, trigger, c.comment_id, c.lead_id, c.text, now);
     if (!sent) {
       await db.prepare(`UPDATE comments SET status = 'repeat', trigger_id = ?2 WHERE comment_id = ?1`).bind(c.comment_id, trigger.id).run();
       return;
@@ -191,7 +191,7 @@ async function sendCommentDm(db: D1Database, token: string | null, skoolLink: st
       db
         .prepare(`INSERT INTO messages (subscriber_id, role, text, created_at) VALUES (?1, 'lead', ?2, ?3)`)
         .bind(sent.lead_id, `[commented on your post] ${c.text}`, now),
-      recordBot(db, sent.lead_id, sent.text, sent.mid, now),
+      storeBot(db, sent.lead_id, sent.text, sent.mid, now),
       db.prepare(`UPDATE comments SET status = 'sent', trigger_id = ?2, sent_at = ?3, error = NULL WHERE comment_id = ?1`).bind(c.comment_id, trigger.id, now),
     ]);
   } catch (e) {
@@ -211,16 +211,16 @@ async function sendCommentDm(db: D1Database, token: string | null, skoolLink: st
   }
 
   const reply = trigger.public_reply ? pick(trigger.public_reply) : null;
-  if (reply && token) await replyToComment(token, c.comment_id, reply).catch((e) => logError(db, "public reply", c.comment_id, e, now));
+  if (reply && token) await answerComment(token, c.comment_id, reply).catch((e) => logError(db, "public reply", c.comment_id, e, now));
 }
 
-// The keyword a refused commenter is told to DM: the automation's first real keyword (handleInboundFlow in flows.ts
+// The keyword a refused commenter is told to DM: the automation's first real keyword (routeInboundFlow in flows.ts
 // runs that automation for them when they DM it). None on automations that don't reply publicly, or on "*".
 const offer = (t: { keyword: string; public_reply: string | null }) =>
   t.public_reply?.trim() ? t.keyword.split(",").map((k) => k.trim()).find((k) => k && k !== "*") : undefined;
 
 // A comment whose DM Instagram refused as too many new conversations gets a public reply saying to DM the keyword
-// instead: a conversation they open isn't capped, and handleInboundFlow answers it with the automation they commented
+// instead: a conversation they open isn't capped, and routeInboundFlow answers it with the automation they commented
 // for. Newest first (they
 // may still be looking), 8 a minute. Their queued retry stays; if the DM automation got it to them first, the retry
 // finds the flow already ran and marks itself repeat.
@@ -244,13 +244,13 @@ export async function tellRefused(db: D1Database, token: string | null, now: num
   for (const id of new Set(results.map((r) => r.trigger_id))) {
     const r = results.find((x) => x.trigger_id === id)!;
     const kw = offer(r);
-    if (kw) await addDmTrigger(db, id, kw, now).catch((e) => logError(db, "auto DM trigger", String(id), e, now));
+    if (kw) await attachDmTrigger(db, id, kw, now).catch((e) => logError(db, "auto DM trigger", String(id), e, now));
   }
   for (const r of results) {
     const kw = offer(r);
     if (kw) {
       const text = FALLBACK_REPLIES[Math.floor(Math.random() * FALLBACK_REPLIES.length)].replace("{kw}", kw.toUpperCase());
-      await replyToComment(token, r.comment_id, text).catch((e) => logError(db, "public reply", r.comment_id, e, now));
+      await answerComment(token, r.comment_id, text).catch((e) => logError(db, "public reply", r.comment_id, e, now));
     }
     await db.prepare(`UPDATE comments SET fallback_at = ?2 WHERE comment_id = ?1`).bind(r.comment_id, kw ? now : 0).run();
   }
@@ -259,12 +259,12 @@ export async function tellRefused(db: D1Database, token: string | null, now: num
 
 // The public reply above tells people to DM the keyword, so while Instagram refuses an automation's comment DMs it
 // gets a DM keyword trigger for that word, unless a live automation already answers it (a DM keyword starts only one,
-// graph.ts dmKeywordOwner). People who DM it without commenting (they read the reply under someone else's comment)
+// graph.ts dmKeywordHolder). People who DM it without commenting (they read the reply under someone else's comment)
 // then get it too, and every run counts on the one card. Marked auto in the When... card; it stays until removed.
-export async function addDmTrigger(db: D1Database, id: number, kw: string, now: number): Promise<boolean> {
+export async function attachDmTrigger(db: D1Database, id: number, kw: string, now: number): Promise<boolean> {
   const t = await db.prepare(`SELECT * FROM triggers WHERE id = ?1 AND enabled = 1 AND deleted_at IS NULL`).bind(id).first<Trigger>();
   const words = dmWords([{ source: "dm", keyword: kw, media_id: null, public_reply: null }]);
-  if (!t || (await dmKeywordOwner(db, -1, words))) return false;
+  if (!t || (await dmKeywordHolder(db, -1, words))) return false;
   const more = moreOf(t);
   if (more.length >= MAX_TRIGGERS - 1) return false;
   const taken = new Set(more.map((x) => x.id));
@@ -315,7 +315,7 @@ export async function tellBacklog(env: Env, token: string | null, now: number, r
     await pace.sleep(Math.floor(rand() * 45_000));
     const text = BACKLOG_REPLIES[(last + 1) % BACKLOG_REPLIES.length].replace("{kw}", kw.toUpperCase());
     try {
-      await replyToComment(token, r.comment_id, text);
+      await answerComment(token, r.comment_id, text);
       await db.batch([
         db.prepare(`UPDATE comments SET fallback_at = ?2 WHERE comment_id = ?1`).bind(r.comment_id, now),
         db.prepare(`INSERT INTO settings (key, value) VALUES ('backlog_reply_n', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(last + 1)),
@@ -339,9 +339,9 @@ export async function tellBacklog(env: Env, token: string | null, now: number, r
 
 // Cron: send queued private replies, oldest first, inside what's left of the hour's budget (at most 40 a minute so a
 // backlog drains steadily instead of in one burst). Past the 7-day window they expire.
-export async function drainComments(db: D1Database, token: string | null, skoolLink: string, now: number): Promise<number> {
+export async function flushCommentQueue(db: D1Database, token: string | null, skoolLink: string, now: number): Promise<number> {
   await db.prepare(`UPDATE comments SET status = 'expired' WHERE status IN ('queued', 'new') AND created_at < ?1`).bind(now - REPLY_WINDOW_MS).run();
-  // Comments a database restart cut off before they were matched (see handleComment). Not the last 90 s: their webhook
+  // Comments a database restart cut off before they were matched (see onComment). Not the last 90 s: their webhook
   // may still be running.
   const { results: cut } = await db
     .prepare(`SELECT comment_id, subscriber_id, username, media_id, text FROM comments WHERE status = 'new' AND created_at < ?1 ORDER BY created_at LIMIT 20`)
@@ -365,7 +365,7 @@ export async function drainComments(db: D1Database, token: string | null, skoolL
     .all<{ comment_id: string; subscriber_id: string; username: string | null; media_id: string | null; text: string; trigger_id: number; created_at: number }>();
   for (const r of results) {
     // Meta's rate limit came back mid-pass: the rest keep their tries (and their own error) for after it.
-    if (metaHeld()) break;
+    if (metaPaused()) break;
     const trigger = await db.prepare(`SELECT * FROM triggers WHERE id = ?1 AND enabled = 1 AND deleted_at IS NULL`).bind(r.trigger_id).first<Trigger>();
     if (!trigger) {
       await db.prepare(`UPDATE comments SET status = 'ignored' WHERE comment_id = ?1`).bind(r.comment_id).run();

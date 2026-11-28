@@ -44,7 +44,7 @@ export async function ownerId(env: Env): Promise<string | null> {
 // into the app mid-sign-in. Phones only get the password form (iCloud Keychain saves it, Face ID fills it).
 export const isPhone = (req: Request | null) => /iPhone|iPad|iPod|Android/i.test(req?.headers.get("User-Agent") ?? "");
 
-export function loginPage(error: string | null = null, req: Request | null = null): Response {
+export function signInPage(error: string | null = null, req: Request | null = null): Response {
   const phone = isPhone(req);
   const ig = `<a class="btn" href="/auth/login">Log in with Instagram</a>`;
   const pw = `<form method="post" action="/login" class="pw">

@@ -5,8 +5,8 @@
 
 import { esc, page, type Role } from "./admin";
 import { helpPage, profilePage } from "./console_pages";
-import { contactsPage } from "./contacts";
-import { homePage } from "./home";
+import { peoplePage } from "./contacts";
+import { overviewPage } from "./home";
 import { STAGES } from "./brain";
 import * as db from "./db";
 import { BASE_URL } from "./links";
@@ -14,10 +14,10 @@ import { COMMUNITY, skoolLinkSql } from "./brand";
 import { midKey, react } from "./meta";
 import { flowChart } from "./flowchart";
 import { waitingLeads } from "./health";
-import { aiBlocker } from "./ready";
+import { assistantGate } from "./ready";
 import { getConfig, saveConfig } from "./settings";
 import { ping } from "./live";
-import { sendDraft, type Env } from "./setter";
+import { deliverDraft, type Env } from "./setter";
 import { icon, STAGE_COLOR } from "./theme";
 import { resolveThread, type MediaRow, type Resolved } from "./attachments";
 import { actsHtml, messageHtml, previewText, quoteHtml, THREAD_ASSETS } from "./thread_view";
@@ -192,7 +192,7 @@ export async function aiPage(env: Env, who: Role, range: Range, now: number, sav
     waiting.offWaiting ? problemRow("AI is off", `${waiting.offWaiting} leads wrote 30+ min ago and nobody has answered them.`, "now") : "",
   ].join("");
   // No script or no API key yet: the switch says what's missing and can't be turned on (turning off always works).
-  const blocker = aiBlocker(env);
+  const blocker = assistantGate(env);
   const canSwitch = aiOn || !blocker;
   return page(
     "AI",
@@ -261,7 +261,7 @@ function filterQs(q: URLSearchParams): string {
 
 // `panes`: the Inbox's own live refreshes, hover prefetches and clicks (header X-Inbox: panes) only swap the list and
 // thread panes in, never the "N conversations" line or the tag picker, so those two queries are skipped for them.
-export async function inboxPage(env: Env, who: Role, q: URLSearchParams, now: number, lead: db.Lead | null = null, panes = false): Promise<Response> {
+export async function conversationsPage(env: Env, who: Role, q: URLSearchParams, now: number, lead: db.Lead | null = null, panes = false): Promise<Response> {
   const aiOn = env.AUTOPILOT === "true";
   const search = (q.get("q") ?? "").trim().replace(/^@/, "");
   const status = q.get("status") ?? "";
@@ -518,7 +518,7 @@ async function threadPanes(env: Env, lead: db.Lead, now: number, msg: string | n
   return thread + side;
 }
 
-// The owner's reply from the inbox goes through sendDraft like any send: same 24h rule, same {{SKOOL_LINK}} fill.
+// The owner's reply from the inbox goes through deliverDraft like any send: same 24h rule, same {{SKOOL_LINK}} fill.
 // Returns an error to show, or null when it went out.
 export async function manualReply(env: Env, lead: db.Lead, bubbles: string[], now: number, replyTo?: string): Promise<string | null> {
   if (!windowLeft(lead, now)) return "Not sent: the 24h reply window is closed.";
@@ -529,7 +529,7 @@ export async function manualReply(env: Env, lead: db.Lead, bubbles: string[], no
   )
     .bind(lead.subscriber_id, last?.id ?? 0, JSON.stringify(bubbles), lead.stage, MANUAL_NOTE, now)
     .first<db.Draft>();
-  await sendDraft(env, draft!, now, bubbles, { replyTo });
+  await deliverDraft(env, draft!, now, bubbles, { replyTo });
   const after = await db.getDraft(env.DB, draft!.id);
   if (after?.status === "sent") return null;
   // A failed hand reply stays here, in the thread.
@@ -603,7 +603,7 @@ const settingsBits = (c: Awaited<ReturnType<typeof getConfig>>) => {
 
 // Settings: the account and the link. Everything about the AI setter is on the AI page. The form names its section,
 // so saving here never touches the AI's settings (and the other way round).
-export async function settingsPage(env: Env, saved: boolean): Promise<Response> {
+export async function preferencesPage(env: Env, saved: boolean): Promise<Response> {
   const c = await getConfig(env);
   const { opt, sec } = settingsBits(c);
   return page(
@@ -745,19 +745,19 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
   if (pathname === "/admin/dashboard" && req.method === "GET") {
     // The browser's UTC offset (theme.ts HEAD leaves it in a cookie), so Home's days are the viewer's days.
     const tz = Number((req.headers.get("Cookie") ?? "").match(/(?:^|;\s*)tz=(-?\d{1,4})(?:;|$)/)?.[1] ?? 0);
-    return homePage(env, who, range, now, Math.abs(tz) <= 840 ? tz : 0);
+    return overviewPage(env, who, range, now, Math.abs(tz) <= 840 ? tz : 0);
   }
   if (pathname === "/admin/ai" && req.method === "GET") return aiPage(env, who, range, now, url.searchParams.has("saved"));
-  if (pathname === "/admin/contacts" && req.method === "GET") return contactsPage(env, who, url.searchParams);
+  if (pathname === "/admin/contacts" && req.method === "GET") return peoplePage(env, who, url.searchParams);
   if (pathname === "/admin/profile" && req.method === "GET") return profilePage(env, who);
   if (pathname === "/admin/help" && req.method === "GET") return helpPage(env, who);
-  if (pathname === "/admin/inbox" && req.method === "GET") return inboxPage(env, who, url.searchParams, now, null, req.headers.get("X-Inbox") === "panes");
+  if (pathname === "/admin/inbox" && req.method === "GET") return conversationsPage(env, who, url.searchParams, now, null, req.headers.get("X-Inbox") === "panes");
   if (pathname === "/admin/live" && req.method === "GET") return Response.json({ v: await liveStamp(env, url.searchParams.get("lead"), now) });
   // The master AI switch in the sidebar: one tap flips autopilot for every thread.
   if (pathname === "/admin/ai" && req.method === "POST") {
     if (who !== "admin") return forbidden;
     const c = await getConfig(env);
-    if (!c.autopilot && aiBlocker(env)) return Response.redirect(new URL("/admin/ai", req.url).toString(), 303); // the page says what's missing
+    if (!c.autopilot && assistantGate(env)) return Response.redirect(new URL("/admin/ai", req.url).toString(), 303); // the page says what's missing
     await saveConfig(env.DB, { ...c, autopilot: !c.autopilot });
     return Response.redirect(new URL(req.headers.get("Referer") ?? "/admin/ai", req.url).toString(), 303);
   }
@@ -773,7 +773,7 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
   }
   if (pathname === "/admin/settings") {
     if (who !== "admin") return forbidden;
-    if (req.method === "GET") return settingsPage(env, url.searchParams.has("saved"));
+    if (req.method === "GET") return preferencesPage(env, url.searchParams.has("saved"));
     const form = await req.formData();
     await saveSettings(env, form);
     return to(form.get("section") === "ai" ? "/admin/ai?saved=1" : "/admin/settings?saved=1");
@@ -784,7 +784,7 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
   const lead = await db.getLead(env.DB, m[1]);
   if (!lead) return new Response("not found", { status: 404 });
   if (who === "review" && !lead.test) return forbidden;
-  if (!m[2]) return req.method === "GET" ? inboxPage(env, who, url.searchParams, now, lead, req.headers.get("X-Inbox") === "panes") : null;
+  if (!m[2]) return req.method === "GET" ? conversationsPage(env, who, url.searchParams, now, lead, req.headers.get("X-Inbox") === "panes") : null;
   if (req.method !== "POST") return null;
 
   const form = await req.formData();
@@ -806,7 +806,7 @@ export async function consoleRoute(env: Env, req: Request, pathname: string, who
         env.DB.prepare(`UPDATE drafts SET status = 'superseded' WHERE subscriber_id = ?1 AND status = 'pending'`).bind(lead.subscriber_id),
       ]);
     } else {
-      if (aiBlocker(env)) return Response.redirect(new URL("/admin/ai", req.url).toString(), 303); // nothing to answer with yet
+      if (assistantGate(env)) return Response.redirect(new URL("/admin/ai", req.url).toString(), 303); // nothing to answer with yet
       await env.DB.prepare(
         `UPDATE leads SET ai_on = 1, status = 'active', paused_reason = NULL, paused_at = NULL,
            followup_due_at = CASE WHEN (SELECT role FROM messages WHERE subscriber_id = ?1 ORDER BY id DESC LIMIT 1) = 'bot' THEN ?2 END

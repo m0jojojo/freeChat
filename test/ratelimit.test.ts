@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
-import { runDueFlows } from "../src/flows";
+import { processDueFlows } from "../src/flows";
 import worker from "../src/index";
-import { graph, graphUnheld, hmacHex, metaBusy, metaHeld, useMetaState } from "../src/meta";
+import { graph, graphDirect, hmacHex, metaOverloaded, metaPaused, useMetaState } from "../src/meta";
 import type { Env } from "../src/setter";
 
 // Meta's rate limits (RATE_LIMITED in src/meta.ts): one answer holds every call, shared through D1, and what was
@@ -72,7 +72,7 @@ describe("Meta's rate limit", () => {
     useMetaState(d1, null, null);
     limited = () => true;
     await expect(send("a")).rejects.toThrow(/instagram 403 code 4/);
-    expect(metaHeld()).toBe(true);
+    expect(metaPaused()).toBe(true);
     expect(await hold(d1)).toEqual({ until: T0 + 5 * MIN, strikes: 1 });
     await expect(send("b")).rejects.toThrow(/instagram 429 code 4: held by freeChat/);
     expect(calls).toHaveLength(1); // held: Meta isn't asked again
@@ -107,7 +107,7 @@ describe("Meta's rate limit", () => {
     await graph("/me/messages", { method: "POST", headers: { Authorization: "Bearer EAAother" }, body: "{}" });
     await expect(send("d")).rejects.toThrow(/held by freeChat/);
     // Connecting or signing in goes through regardless.
-    await graphUnheld("/me?fields=user_id", { headers: { Authorization: "Bearer IGAAtok" } });
+    await graphDirect("/me?fields=user_id", { headers: { Authorization: "Bearer IGAAtok" } });
   });
 
   it("an isolate never shortens or clears a hold another one wrote", async () => {
@@ -127,7 +127,7 @@ describe("Meta's rate limit", () => {
     useMetaState(makeD1(), null, null);
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: { message: "(#4) Application request limit reached", code: 4, error_subcode: 2534040 } }, { status: 403 }));
     await expect(send("a")).rejects.toThrow(/code 4/);
-    expect(metaHeld()).toBe(false);
+    expect(metaPaused()).toBe(false);
     await send("b");
   });
 
@@ -136,7 +136,7 @@ describe("Meta's rate limit", () => {
     await db.setSetting(env.DB, "ig_token", "IGAAtok");
     await db.setSetting(env.DB, "meta_hold", JSON.stringify({ ig: { until: T0 + 3 * MIN, strikes: 1 } }));
     await worker.fetch(new Request("https://x/privacy"), env, ctx); // any request loads it
-    expect(metaHeld()).toBe(true);
+    expect(metaPaused()).toBe(true);
     await expect(send("x")).rejects.toThrow(/held by freeChat/);
     expect(calls).toHaveLength(0);
   });
@@ -146,16 +146,16 @@ describe("Meta's rate limit", () => {
     useMetaState(d1, null, null);
     headers = { "x-app-usage": JSON.stringify({ call_count: 40, total_time: 12, total_cputime: 9 }) };
     await send("a");
-    expect(metaBusy()).toBe(false);
+    expect(metaOverloaded()).toBe(false);
     headers = { "x-app-usage": JSON.stringify({ call_count: 81, total_time: 12, total_cputime: 9 }) };
     await send("b");
-    expect(metaBusy()).toBe(true);
+    expect(metaOverloaded()).toBe(true);
     expect(JSON.parse((await db.getSetting(d1, "meta_usage"))!)).toEqual({ pct: 81, at: T0 });
     headers = {};
     await send("c"); // no reading: the last one stands
-    expect(metaBusy()).toBe(true);
+    expect(metaOverloaded()).toBe(true);
     vi.setSystemTime(T0 + 6 * MIN);
-    expect(metaBusy()).toBe(false); // a reading that old says nothing
+    expect(metaOverloaded()).toBe(false); // a reading that old says nothing
   });
 
   it("a flow message the limit stops waits, then goes on from that message, once, even if they wrote meanwhile", async () => {
@@ -181,12 +181,12 @@ describe("Meta's rate limit", () => {
 
     limited = () => false;
     await dm("m2", "?? where is it");
-    await runDueFlows(env, Date.now()); // still held
+    await processDueFlows(env, Date.now()); // still held
     expect(texts()).toEqual(["one", "two"]);
 
     vi.setSystemTime(T0 + 7 * MIN);
-    await runDueFlows(env, Date.now());
-    await runDueFlows(env, Date.now()); // claimed once
+    await processDueFlows(env, Date.now());
+    await processDueFlows(env, Date.now()); // claimed once
     expect(texts()).toEqual(["one", "two", "two", "three"]);
     const bots = await env.DB.prepare(`SELECT text FROM messages WHERE role = 'bot' ORDER BY id`).all<{ text: string }>();
     expect(bots.results.map((m) => m.text)).toEqual(["one", "two", "three"]);

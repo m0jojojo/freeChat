@@ -19,7 +19,7 @@ const row = (over: Partial<RosterRow> = {}): RosterRow => ({
   ...over,
 });
 const lead = (d1: D1Database, id: string, name: string, username: string) =>
-  db.recordInbound(d1, { subscriber_id: id, username, first_name: name, text: "hey", mid: `in-${id}` }, T);
+  db.storeInbound(d1, { subscriber_id: id, username, first_name: name, text: "hey", mid: `in-${id}` }, T);
 const tags = async (d1: D1Database, id: string) =>
   (await d1.prepare(`SELECT tag FROM lead_tags WHERE subscriber_id = ?1 ORDER BY tag`).bind(id).all<{ tag: string }>()).results.map((r) => r.tag);
 

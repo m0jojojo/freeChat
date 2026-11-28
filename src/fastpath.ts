@@ -6,7 +6,7 @@ import * as db from "./db";
 import { logError } from "./health";
 import { enrichText, pendingMedia, senses } from "./media";
 import { senderAction, type MetaEvent } from "./meta";
-import { draftFor, sendable, sendDraft, type Env } from "./setter";
+import { draftFor, sendable, deliverDraft, type Env } from "./setter";
 
 // Long enough for "hey" + "saw ur reel" to land as one burst, short enough to stay inside 30s with the model call.
 export const BURST_MS = 5_000;
@@ -48,10 +48,10 @@ export async function replySoon(env: Env, leadId: string, mid: string, sleep = p
   await sleep(Math.max(0, draft.send_after - Date.now()));
   const fresh = await db.getLead(env.DB, leadId);
   if (!fresh || !sendable(fresh, draft)) return;
-  await sendDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: token ? typingAt : undefined });
+  await deliverDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: token ? typingAt : undefined });
 }
 
-export async function afterInbound(env: Env, ev: MetaEvent): Promise<void> {
+export async function postInbound(env: Env, ev: MetaEvent): Promise<void> {
   try {
     await enrichInbound(env, ev);
     const one = env.AUTOPILOT !== "true" && (await env.DB.prepare(`SELECT ai_on FROM leads WHERE subscriber_id = ?1`).bind(ev.lead_id).first<{ ai_on: number }>())?.ai_on === 1;

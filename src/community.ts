@@ -114,7 +114,7 @@ export function renderCommunity(c: Community, now: number): string {
   return lines.join("\n");
 }
 
-export async function refreshCommunity(env: Env, now: number, fetcher: (token: string) => Promise<Community> = fetchCommunity): Promise<void> {
+export async function updateCommunity(env: Env, now: number, fetcher: (token: string) => Promise<Community> = fetchCommunity): Promise<void> {
   if (!env.SKOOL_AUTH_TOKEN) return;
   if (now - Number((await db.getSetting(env.DB, "community_at")) ?? 0) < EVERY_MS) return;
   try {

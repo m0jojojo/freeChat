@@ -6,7 +6,7 @@ vi.mock("../src/brain", async (orig) => ({ ...(await orig<typeof import("../src/
 import { applyUpdate, MEDIA_TTL_MS, partsFromApi, resolveThread, splitText, threadLink, type MediaRow } from "../src/attachments";
 import * as db from "../src/db";
 import worker from "../src/index";
-import { hmacHex, parseMessageUpdates, parseParts, parseReplies, parseWebhook, webhookParts } from "../src/meta";
+import { hmacHex, decodeMessageUpdates, parseParts, decodeReplies, decodeWebhook, webhookParts } from "../src/meta";
 import type { Env } from "../src/setter";
 import { syncText } from "../src/sync";
 import { messageHtml, previewText, quoteHtml } from "../src/thread_view";
@@ -59,7 +59,7 @@ async function addMessage(env: Env, m: { text: string; mid?: string | null; role
 afterEach(() => vi.unstubAllGlobals());
 
 describe("webhook parser, per kind", () => {
-  const one = (message: Record<string, unknown>) => parseWebhook(inbound({ mid: "mid.1", ...message }))[0];
+  const one = (message: Record<string, unknown>) => decodeWebhook(inbound({ mid: "mid.1", ...message }))[0];
   const parts = (message: Record<string, unknown>) => parseParts(inbound({ mid: "mid.1", ...message })).get("mid.1");
 
   it("keeps the model's text summary and adds structure", () => {
@@ -97,7 +97,7 @@ describe("webhook parser, per kind", () => {
 
   it("reactions, edits and unsends become updates", () => {
     expect(
-      parseMessageUpdates(
+      decodeMessageUpdates(
         hook([
           { sender: { id: LEAD }, recipient: { id: ME }, timestamp: T0, reaction: { mid: "m1", action: "react", reaction: "love", emoji: "❤️" } },
           { sender: { id: ME }, recipient: { id: LEAD }, timestamp: T0, reaction: { mid: "m2", action: "react", emoji: "\u{1F602}" } },
@@ -468,10 +468,10 @@ describe("swipe-to-reply", () => {
   const echo = (message: Record<string, unknown>, at = T0) => hook([{ sender: { id: ME }, recipient: { id: LEAD }, timestamp: at, message: { is_echo: true, ...message } }]);
 
   it("reads reply_to.mid off their messages and our echoes, never off a story reply", () => {
-    expect([...parseReplies(inbound({ mid: "m.2", text: "yes", reply_to: { mid: "m.1" } }))]).toEqual([["m.2", "m.1"]]);
-    expect([...parseReplies(echo({ mid: "m.3", text: "bet", reply_to: { mid: "m.2" } }))]).toEqual([["m.3", "m.2"]]);
-    expect(parseReplies(inbound({ mid: "m.4", text: "fire", reply_to: { story: { id: "s1", url: CDN } } })).size).toBe(0);
-    expect(parseReplies(inbound({ mid: "m.5", text: "plain" })).size).toBe(0);
+    expect([...decodeReplies(inbound({ mid: "m.2", text: "yes", reply_to: { mid: "m.1" } }))]).toEqual([["m.2", "m.1"]]);
+    expect([...decodeReplies(echo({ mid: "m.3", text: "bet", reply_to: { mid: "m.2" } }))]).toEqual([["m.3", "m.2"]]);
+    expect(decodeReplies(inbound({ mid: "m.4", text: "fire", reply_to: { story: { id: "s1", url: CDN } } })).size).toBe(0);
+    expect(decodeReplies(inbound({ mid: "m.5", text: "plain" })).size).toBe(0);
   });
 
   it("a reply sent from the IG app shows the message it quotes above it, like Instagram", async () => {

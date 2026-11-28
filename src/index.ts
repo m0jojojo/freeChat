@@ -1,30 +1,30 @@
 import { IG_HANDLE } from "./brand";
-import { clearCookie, isPhone, loginPage, ownerId, sessionCookie } from "./session";
-import { handleEcho } from "./autonomy";
-import { afterInbound } from "./fastpath";
-import { automationsPage, handleAdminPost, role } from "./admin";
-import { drainComments, handleComment, lockNextPost, tellBacklog } from "./comments";
-import { syncComments } from "./comment_sync";
-import { runBroadcasts } from "./broadcast";
-import { checkHealth, cronStep, logError, webhookSeen } from "./health";
+import { clearCookie, isPhone, signInPage, ownerId, sessionCookie } from "./session";
+import { onEcho } from "./autonomy";
+import { postInbound } from "./fastpath";
+import { flowsListPage, adminPostRoute, role } from "./admin";
+import { flushCommentQueue, onComment, lockNextPost, tellBacklog } from "./comments";
+import { pullComments } from "./comment_sync";
+import { processBroadcasts } from "./broadcast";
+import { runHealthCheck, cronStep, logError, webhookSeen } from "./health";
 import { flowsAdminPost, flowsPage } from "./admin_flows";
 import { consoleRoute } from "./dashboard";
-import { fillMessageKeys, getLead, getSetting, recordInbound, setSetting } from "./db";
-import { flowClick, flowSignals, handlePostback, handleRead, inboundFlow, parsePostbacks, parseReads, pendingFlow, resumeInbound, runDueFlows } from "./flows";
-import { handleClick } from "./links";
-import { getSubscriber, parseInbound } from "./manychat";
-import { authorizeUrl, exchangeCode, exchangeUnified, graph, graphUnheld, fetchProfile, parseComments, parseMessageUpdates, parseParts, parseReplies, parseSignedRequest, parseWebhook, pageShared, subscribe, subscribeTaps, unifiedToken, metaBusy, metaHeld, useAccount, useMetaState, useOtherToken, verifySignature } from "./meta";
+import { fillMessageKeys, getLead, getSetting, storeInbound, setSetting } from "./db";
+import { flowClick, flowSignals, onPostback, onReadReceipt, inboundFlow, decodePostbacks, decodeReads, pendingFlow, resumeInbound, processDueFlows } from "./flows";
+import { onLinkClick } from "./links";
+import { getSubscriber, decodeInbound } from "./manychat";
+import { authorizeUrl, exchangeCode, exchangeUnified, graph, graphDirect, fetchProfile, decodeComments, decodeMessageUpdates, parseParts, decodeReplies, parseSignedRequest, decodeWebhook, pageShared, subscribe, subscribeTaps, unifiedToken, metaOverloaded, metaPaused, useAccount, useMetaState, tryAlternateToken, checkSignature } from "./meta";
 import { applyUpdate, mediaRoute, saveParts, saveReplyTo } from "./attachments";
-import { legalPage } from "./pages";
+import { policyPage } from "./pages";
 import { saveProfile } from "./profiles";
-import { withSettings } from "./settings";
+import { mergeSettings } from "./settings";
 import { FAVICON, FAVICON_SVG } from "./theme";
-import { syncJoins } from "./joins";
-import { syncRoster } from "./roster";
-import { refreshMoves } from "./moves";
-import { refreshCommunity } from "./community";
-import { learnFromHandoffs } from "./learn";
-import { runSendJobs, tick, type Env, type SendJob } from "./setter";
+import { pullJoins } from "./joins";
+import { pullRoster } from "./roster";
+import { updateMoves } from "./moves";
+import { updateCommunity } from "./community";
+import { studyHandoffs } from "./learn";
+import { processSendJobs, tick, type Env, type SendJob } from "./setter";
 import { ping } from "./live";
 
 export { LiveHub } from "./live";
@@ -43,23 +43,23 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
   // a moment (no gap), so the other app's webhooks count only for its taps: a tap goes to the app that owns the thread,
   // which for a day after a switch is often the old one, and nothing else of its (DMs, echoes, comments) runs twice. A
   // tap that reaches both apps still runs once (flow_taps).
-  if (!(await verifySignature(inUseSecret(env, token), raw, signature))) {
-    const other = env.META_UNIFIED_APP_SECRET && (await verifySignature(unifiedToken(token) ? env.META_APP_SECRET : env.META_UNIFIED_APP_SECRET, raw, signature));
+  if (!(await checkSignature(inUseSecret(env, token), raw, signature))) {
+    const other = env.META_UNIFIED_APP_SECRET && (await checkSignature(unifiedToken(token) ? env.META_APP_SECRET : env.META_UNIFIED_APP_SECRET, raw, signature));
     if (!other) return new Response("bad signature", { status: 401 });
-    const taps = token ? parsePostbacks(JSON.parse(raw)) : [];
-    for (const pb of taps) await handlePostback(env, token!, pb, Date.now());
+    const taps = token ? decodePostbacks(JSON.parse(raw)) : [];
+    for (const pb of taps) await onPostback(env, token!, pb, Date.now());
     ctx.waitUntil(Promise.all(taps.map((pb) => ping(env, pb.lead_id))));
     return new Response("ok (the other login)");
   }
   await webhookSeen(env.DB, Date.now()); // so a silent webhook can be noticed (src/health.ts)
   const payload = JSON.parse(raw);
-  for (const c of parseComments(payload)) await handleComment(env.DB, token, env.SKOOL_LINK, c, Date.now());
+  for (const c of decodeComments(payload)) await onComment(env.DB, token, env.SKOOL_LINK, c, Date.now());
   const signals = flowSignals(payload);
   const touched = new Set<string>();
-  for (const ev of parseWebhook(payload)) {
+  for (const ev of decodeWebhook(payload)) {
     touched.add(ev.lead_id);
     if (ev.kind === "echo") {
-      await handleEcho(env.DB, ev);
+      await onEcho(env.DB, ev);
       continue;
     }
     const known = await getLead(env.DB, ev.lead_id);
@@ -67,23 +67,23 @@ async function handleMeta(req: Request, env: Env, ctx: ExecutionContext): Promis
     const profile = lookup ? await fetchProfile(token, ev.lead_id) : { username: known?.username ?? null, name: null, pic: null };
     const sig = signals.get(ev.mid);
     const pending = token ? pendingFlow({ text: ev.text, sig, isNew: !known }, Date.now()) : undefined; // see resumeInbound
-    const fresh = await recordInbound(env.DB, { subscriber_id: ev.lead_id, username: profile.username, first_name: profile.name, text: ev.text, mid: ev.mid, pending }, ev.at);
+    const fresh = await storeInbound(env.DB, { subscriber_id: ev.lead_id, username: profile.username, first_name: profile.name, text: ev.text, mid: ev.mid, pending }, ev.at);
     if (lookup) await saveProfile(env.DB, ev.lead_id, profile, Date.now());
     if (!fresh) continue;
     // Keyword / story / welcome flows answer instantly; anything they don't cover waits for the AI
     // (autopilot's fast path stands down once a flow reply is the thread's latest message).
     if (token) await inboundFlow(env, token, ev, sig, !known, Date.now());
-    ctx.waitUntil(afterInbound(env, ev));
+    ctx.waitUntil(postInbound(env, ev));
   }
-  if (token) for (const pb of parsePostbacks(payload)) await handlePostback(env, token, pb, Date.now());
+  if (token) for (const pb of decodePostbacks(payload)) await onPostback(env, token, pb, Date.now());
   // Structure for the Inbox (images, shares, stories...) and reactions / edits / unsends on messages we have.
   for (const [mid, parts] of parseParts(payload)) await saveParts(env.DB, mid, parts);
-  for (const [mid, to] of parseReplies(payload)) await saveReplyTo(env.DB, mid, to);
-  for (const u of parseMessageUpdates(payload)) await applyUpdate(env.DB, u, Date.now());
-  for (const pb of parsePostbacks(payload)) touched.add(pb.lead_id);
+  for (const [mid, to] of decodeReplies(payload)) await saveReplyTo(env.DB, mid, to);
+  for (const u of decodeMessageUpdates(payload)) await applyUpdate(env.DB, u, Date.now());
+  for (const pb of decodePostbacks(payload)) touched.add(pb.lead_id);
   ctx.waitUntil(Promise.all([...touched].map((lead) => ping(env, lead)))); // open Inbox tabs update now
   // Read receipts: the Opened count on Send Message cards.
-  for (const r of parseReads(payload)) await handleRead(env.DB, r);
+  for (const r of decodeReads(payload)) await onReadReceipt(env.DB, r);
   return new Response("ok");
 }
 
@@ -95,7 +95,7 @@ async function login(env: Env): Promise<void> {
   const s = new Map(results.map((r) => [r.key, r.value]));
   const unified = Boolean(env.META_LOGIN_CONFIG_ID);
   useAccount(unified ? (s.get("ig_account_id") ?? null) : null);
-  useOtherToken(unified ? (s.get("ig_token_previous") ?? null) : null); // sends in threads the other login's app still owns
+  tryAlternateToken(unified ? (s.get("ig_token_previous") ?? null) : null); // sends in threads the other login's app still owns
   useMetaState(env.DB, s.get("meta_hold"), s.get("meta_usage"), s.get("ig_token")); // which login's hold applies
 }
 
@@ -156,24 +156,24 @@ async function handleAuth(req: Request, env: Env, pathname: string): Promise<Res
   const expected = (req.headers.get("Cookie") ?? "").match(new RegExp(`(?:^|;\\s*)${STATE_COOKIE}=([^;]+)`))?.[1];
   if (!code || !state || state !== expected) {
     const why = url.searchParams.get("error_description") ?? "That sign-in expired or was opened in another browser. Try again here.";
-    return withCleared(loginPage(why, req));
+    return withCleared(signInPage(why, req));
   }
   const login = state.startsWith("login:");
   const kind = state.replace(/^login:/, "").slice(0, 2); // "u:" / "i:"; a sign-in started before these existed: the config decides
   const viaUnified = kind === "u:" || (kind !== "i:" && Boolean(env.META_LOGIN_CONFIG_ID));
   try {
     const unified = viaUnified ? await pickUnified(env, redirectUri, code.replace(/#_$/, "")) : null;
-    if (typeof unified === "string") return withCleared(loginPage(unified, req));
+    if (typeof unified === "string") return withCleared(signInPage(unified, req));
     const { token, userId } = unified ?? (await exchangeCode(env.META_IG_APP_ID, env.META_APP_SECRET, redirectUri, code.replace(/#_$/, "")));
     if (login) {
       // Compare Instagram account ids from /me: OAuth's user_id is app-scoped and arrives as a lossy JSON number.
       const owner = await ownerId(env).catch(() => null);
-      const me = unified?.me ?? (await graphUnheld<{ user_id: string; username?: string }>(`/me?fields=user_id,username`, { headers: { Authorization: `Bearer ${token}` } }));
+      const me = unified?.me ?? (await graphDirect<{ user_id: string; username?: string }>(`/me?fields=user_id,username`, { headers: { Authorization: `Bearer ${token}` } }));
       const who = me.user_id;
-      if (owner && who !== owner) return withCleared(loginPage("That Instagram account isn't the one this setter runs.", req));
+      if (owner && who !== owner) return withCleared(signInPage("That Instagram account isn't the one this setter runs.", req));
       // The very first sign-in on a fresh install claims it, so only the account it was set up for (brand.ts) may.
       if (!owner && (me.username ?? "").toLowerCase() !== IG_HANDLE.toLowerCase()) {
-        return withCleared(loginPage(`This freeChat is set up for @${IG_HANDLE}. Log in with that Instagram account.`, req));
+        return withCleared(signInPage(`This freeChat is set up for @${IG_HANDLE}. Log in with that Instagram account.`, req));
       }
       await setSetting(env.DB, "ig_token", token); // a fresh 60-day token is a free bonus of logging in
       await setSetting(env.DB, "ig_token_at", String(Date.now()));
@@ -190,7 +190,7 @@ async function handleAuth(req: Request, env: Env, pathname: string): Promise<Res
     }
     // Same account? Compared by the account id, which both logins share (ig_user_id is app-scoped under Instagram Login).
     const owner = await getSetting(env.DB, "ig_account_id");
-    const account = unified ? unified.userId : owner ? (await graphUnheld<{ user_id: string }>(`/me?fields=user_id`, { headers: { Authorization: `Bearer ${token}` } })).user_id : null;
+    const account = unified ? unified.userId : owner ? (await graphDirect<{ user_id: string }>(`/me?fields=user_id`, { headers: { Authorization: `Bearer ${token}` } })).user_id : null;
     const primary = await getSetting(env.DB, "ig_user_id");
     if (owner ? account !== owner : primary && primary !== userId) {
       // A second account (Meta's App Review tester) is shown in /admin but never replaces the live one.
@@ -204,7 +204,7 @@ async function handleAuth(req: Request, env: Env, pathname: string): Promise<Res
     // Unified login only delivers DMs when the Page the account is linked to was shared (comments come either way), so a
     // move without it would quietly leave DMs to the per-minute sync: refuse it, nothing changes.
     if (moving && unified && !(await pageShared(token, unified.userId))) {
-      return withCleared(loginPage("Nothing moved: Meta didn't share the Facebook Page your Instagram is linked to, and without it your DMs wouldn't arrive. Open /auth/start again and pick that Page too.", req));
+      return withCleared(signInPage("Nothing moved: Meta didn't share the Facebook Page your Instagram is linked to, and without it your DMs wouldn't arrive. Open /auth/start again and pick that Page too.", req));
     }
     if (unified) useAccount(unified.userId);
     await subscribe(token);
@@ -214,12 +214,12 @@ async function handleAuth(req: Request, env: Env, pathname: string): Promise<Res
     if (unified) await setSetting(env.DB, "ig_account_id", userId); // every later request addresses the account by it
     if (moving) {
       await setSetting(env.DB, "ig_token_previous", previous!); // what to go back to, with /auth/start
-      useOtherToken(previous!);
+      tryAlternateToken(previous!);
       await subscribeTaps(previous!).catch((e) => console.error("old login's subscription stays as it was (only its taps count):", e));
     }
   } catch (e) {
     console.error("instagram login/connect failed:", e);
-    return withCleared(loginPage(`Instagram didn't finish the sign-in (${String(e).slice(0, 120)}). Try again.`, req));
+    return withCleared(signInPage(`Instagram didn't finish the sign-in (${String(e).slice(0, 120)}). Try again.`, req));
   }
   return Response.redirect(`${url.origin}/admin`, 303);
 }
@@ -264,34 +264,34 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   {
     const { pathname } = new URL(req.url);
 
-    if (pathname === "/meta") return handleMeta(req, await withSettings(env), ctx);
+    if (pathname === "/meta") return handleMeta(req, await mergeSettings(env), ctx);
     const link = pathname.match(/^\/l\/([A-Za-z0-9]+)$/);
-    if (link) return handleClick(req, env, link[1], Date.now());
+    if (link) return onLinkClick(req, env, link[1], Date.now());
     if (pathname === "/auth/start" || pathname === "/auth/login" || pathname === "/auth/callback") return handleAuth(req, env, pathname);
     if (pathname === "/login" && req.method === "POST") {
       // The password form: same 90-day cookie as Instagram login, so a phone signs in once.
       const pw = String((await req.formData().catch(() => null))?.get("password") ?? "");
-      if (!env.ADMIN_PASSWORD || pw !== env.ADMIN_PASSWORD) return loginPage("Wrong password.", req);
+      if (!env.ADMIN_PASSWORD || pw !== env.ADMIN_PASSWORD) return signInPage("Wrong password.", req);
       return new Response(null, { status: 303, headers: { Location: `${new URL(req.url).origin}/admin/dashboard`, "Set-Cookie": await sessionCookie(env, Date.now()) } });
     }
-    if (pathname === "/login") return (await role(req, env)) === "admin" ? Response.redirect(`${new URL(req.url).origin}/admin/dashboard`, 302) : loginPage(null, req);
+    if (pathname === "/login") return (await role(req, env)) === "admin" ? Response.redirect(`${new URL(req.url).origin}/admin/dashboard`, 302) : signInPage(null, req);
     if (pathname === "/logout") return new Response(null, { status: 303, headers: { Location: "/login", "Set-Cookie": clearCookie } });
     if ((pathname === "/deauthorize" || pathname === "/data-deletion") && req.method === "POST") return handleRevoke(req, env, pathname);
     const click = pathname.match(/^\/f\/(\d+)(?:\/([A-Za-z0-9_-]+))?$/);
     if (click) return flowClick(env, Number(click[1]), click[2] ?? null, Date.now());
     if (pathname === "/favicon.ico") return new Response(FAVICON_SVG, { headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" } });
-    if (pathname === "/privacy" || pathname === "/terms" || pathname === "/data-deletion") return legalPage(pathname);
+    if (pathname === "/privacy" || pathname === "/terms" || pathname === "/data-deletion") return policyPage(pathname);
 
     // Manychat External Request (Default Reply flow) -> one inbound DM.
     if (pathname === "/manychat" && req.method === "POST") {
       if (!env.INBOUND_SECRET || req.headers.get("X-Setter-Key") !== env.INBOUND_SECRET) {
         return new Response("unauthorized", { status: 401 });
       }
-      const inbound = parseInbound(await req.json().catch(() => null));
+      const inbound = decodeInbound(await req.json().catch(() => null));
       if (inbound) {
         // Key the lead by its Instagram id so it's the same thread Meta's webhooks and comments land on.
         const sub = await getSubscriber(env.MANYCHAT_API_KEY, inbound.subscriber_id).catch(() => null);
-        await recordInbound(
+        await storeInbound(
           env.DB,
           {
             subscriber_id: sub?.ig_id ?? inbound.subscriber_id,
@@ -318,13 +318,13 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
       if (pathname === "/admin/password") return Response.redirect(`${new URL(req.url).origin}/admin/dashboard`, 302);
       if (pathname.startsWith("/admin/media/")) return mediaRoute(env.DB, req, pathname, who === "review");
       if (pathname === "/admin/live/ws") return env.LIVE ? env.LIVE.get(env.LIVE.idFromName("inbox")).fetch(req) : new Response("live updates off", { status: 501 });
-      const e = await withSettings(env);
+      const e = await mergeSettings(env);
       if (pathname.startsWith("/admin/flows")) return req.method === "POST" ? flowsAdminPost(e, req, pathname, who) : flowsPage(e, req, pathname, who);
       if (pathname.startsWith("/admin/automations/") && req.method === "POST") return flowsAdminPost(e, req, pathname, who);
       const own = await consoleRoute(e, req, pathname, who);
       if (own) return own;
-      if (req.method === "POST") return handleAdminPost(e, req, pathname, who);
-      if (pathname === "/admin/automations") return automationsPage(e, req, who);
+      if (req.method === "POST") return adminPostRoute(e, req, pathname, who);
+      if (pathname === "/admin/automations") return flowsListPage(e, req, who);
       return Response.redirect(new URL("/admin/dashboard", req.url).toString(), 302);
     }
 
@@ -337,32 +337,32 @@ export default {
 
   async queue(batch: MessageBatch<SendJob>, env: Env): Promise<void> {
     await login(env);
-    await runSendJobs(await withSettings(env), batch.messages.map((m) => m.body));
+    await processSendJobs(await mergeSettings(env), batch.messages.map((m) => m.body));
     batch.ackAll();
   },
 
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
-      Promise.all([withSettings(env), login(env)]).then(([e]) =>
+      Promise.all([mergeSettings(env), login(env)]).then(([e]) =>
         // Each step on its own: one failing never stops the rest, and five failures in a row text the owner.
         Promise.all([
           cronStep(e, "setter", Date.now(), () => tick(e, Date.now())),
-          cronStep(e, "flow delays", Date.now(), () => runDueFlows(e, Date.now())),
+          cronStep(e, "flow delays", Date.now(), () => processDueFlows(e, Date.now())),
           cronStep(e, "resume", Date.now(), () => resumeInbound(e, Date.now())), // DMs and taps a database restart cut off
           // While Meta's rate limit holds (or the budget is nearly used), what can wait does; see RATE_LIMITED in src/meta.ts.
-          cronStep(e, "broadcasts", Date.now(), async () => metaBusy() || runBroadcasts(e, Date.now())), // a few a minute, inside the 24h window only
-          cronStep(e, "skool joins", Date.now(), () => syncJoins(e, Date.now())), // new Skool members, matched to their DM lead
-          cronStep(e, "skool roster", Date.now(), () => syncRoster(e, Date.now())), // members + churned, so the setter never pitches a customer
-          cronStep(e, "skool facts", Date.now(), () => refreshCommunity(e, Date.now())), // call times, size, activity, classroom
-          cronStep(e, "learn", Date.now(), () => learnFromHandoffs(e, Date.now())), // The owner's own answers to handoffs become knowledge
-          cronStep(e, "funnel moves", Date.now(), () => refreshMoves(e, Date.now())), // the funnel's furthest move per lead
+          cronStep(e, "broadcasts", Date.now(), async () => metaOverloaded() || processBroadcasts(e, Date.now())), // a few a minute, inside the 24h window only
+          cronStep(e, "skool joins", Date.now(), () => pullJoins(e, Date.now())), // new Skool members, matched to their DM lead
+          cronStep(e, "skool roster", Date.now(), () => pullRoster(e, Date.now())), // members + churned, so the setter never pitches a customer
+          cronStep(e, "skool facts", Date.now(), () => updateCommunity(e, Date.now())), // call times, size, activity, classroom
+          cronStep(e, "learn", Date.now(), () => studyHandoffs(e, Date.now())), // The owner's own answers to handoffs become knowledge
+          cronStep(e, "funnel moves", Date.now(), () => updateMoves(e, Date.now())), // the funnel's furthest move per lead
           // Held, a retry would only use up one of the comment's tries.
-          cronStep(e, "comment queue", Date.now(), async () => metaHeld() || drainComments(e.DB, await getSetting(e.DB, "ig_token"), e.SKOOL_LINK, Date.now())),
-          cronStep(e, "comment backfill", Date.now(), async () => metaBusy() || syncComments(e, Date.now())), // comments the webhook missed
-          cronStep(e, "backlog replies", Date.now(), async () => metaBusy() || tellBacklog(e, await getSetting(e.DB, "ig_token"), Date.now())), // refused comments from before the DM-keyword reply, one a minute
-          cronStep(e, "next post", Date.now(), async () => metaHeld() || lockNextPost(e.DB, await getSetting(e.DB, "ig_token"), Date.now())), // a Next Post or Reel trigger finds its post
+          cronStep(e, "comment queue", Date.now(), async () => metaPaused() || flushCommentQueue(e.DB, await getSetting(e.DB, "ig_token"), e.SKOOL_LINK, Date.now())),
+          cronStep(e, "comment backfill", Date.now(), async () => metaOverloaded() || pullComments(e, Date.now())), // comments the webhook missed
+          cronStep(e, "backlog replies", Date.now(), async () => metaOverloaded() || tellBacklog(e, await getSetting(e.DB, "ig_token"), Date.now())), // refused comments from before the DM-keyword reply, one a minute
+          cronStep(e, "next post", Date.now(), async () => metaPaused() || lockNextPost(e.DB, await getSetting(e.DB, "ig_token"), Date.now())), // a Next Post or Reel trigger finds its post
           cronStep(e, "message keys", Date.now(), () => fillMessageKeys(e.DB)), // messages.mkey: finds a message by either login's id
-          cronStep(e, "health", Date.now(), () => checkHealth(e, Date.now())),
+          cronStep(e, "health", Date.now(), () => runHealthCheck(e, Date.now())),
         ]),
       ),
     );

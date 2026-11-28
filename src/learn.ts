@@ -35,7 +35,7 @@ const LEARNED_SCHEMA = {
   additionalProperties: false,
 };
 
-export async function extractFacts(apiKey: string, known: string, convo: string, log?: Meter): Promise<string[]> {
+export async function pullFacts(apiKey: string, known: string, convo: string, log?: Meter): Promise<string[]> {
   const client = new Anthropic({ apiKey });
   const response = await client.beta.messages.create({
     model: "claude-opus-5-5",
@@ -68,7 +68,7 @@ interface Handoff {
   username: string | null;
 }
 
-export async function learnFromHandoffs(env: Env, now: number, extract: typeof extractFacts = extractFacts): Promise<void> {
+export async function studyHandoffs(env: Env, now: number, extract: typeof pullFacts = pullFacts): Promise<void> {
   const { results } = await env.DB.prepare(
     `SELECT d.id, d.subscriber_id, d.after_message_id, d.bubbles, d.note, d.created_at, l.username FROM drafts d JOIN leads l ON l.subscriber_id = d.subscriber_id
      WHERE d.action = 'handoff' AND d.learned_at IS NULL AND d.created_at > ?1 ORDER BY d.id LIMIT 100`,

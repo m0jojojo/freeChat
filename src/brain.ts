@@ -42,7 +42,7 @@ export function renderTranscript(name: string | null, history: Message[], ask = 
 }
 
 // Bubbles must never carry a raw URL or em dash; the link only goes out via the placeholder.
-export function cleanBubbles(bubbles: string[]): string[] {
+export function tidyBubbles(bubbles: string[]): string[] {
   return bubbles
     .map((b) => b.replace(/—/g, ",").replace(/\s+,/g, ",").trim())
     .filter((b) => b.length > 0)
@@ -70,5 +70,5 @@ export async function decide(apiKey: string, name: string | null, history: Messa
   }
   const text = response.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
   const decision = Decision.parse(JSON.parse(text));
-  return { ...decision, bubbles: capAddress(cleanBubbles(decision.bubbles), history) };
+  return { ...decision, bubbles: capAddress(tidyBubbles(decision.bubbles), history) };
 }

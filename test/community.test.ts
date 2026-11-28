@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
-import { refreshCommunity, renderCommunity, type Community } from "../src/community";
+import { updateCommunity, renderCommunity, type Community } from "../src/community";
 import type { Env } from "../src/setter";
 
 const NOW = Date.parse("2026-10-29T21:00:00Z"); // Thu 4pm Central
@@ -48,16 +48,16 @@ describe("live community facts", () => {
     const env = { DB: makeD1(), SKOOL_AUTH_TOKEN: "tok" } as unknown as Env;
     let reads = 0;
     const ok = async () => (reads++, COMMUNITY);
-    await refreshCommunity(env, NOW, ok);
+    await updateCommunity(env, NOW, ok);
     expect(await db.getSetting(env.DB, "community_facts")).toContain("every Tue and Thu, 4-5pm");
-    await refreshCommunity(env, NOW + 5 * HOUR, ok);
+    await updateCommunity(env, NOW + 5 * HOUR, ok);
     expect(reads).toBe(1);
     const broken = async (): Promise<Community> => (reads++, Promise.reject(new Error("skool down")));
-    await expect(refreshCommunity(env, NOW + 6 * HOUR, broken)).rejects.toThrow("skool down");
+    await expect(updateCommunity(env, NOW + 6 * HOUR, broken)).rejects.toThrow("skool down");
     expect(await db.getSetting(env.DB, "community_facts")).toContain("every Tue and Thu, 4-5pm");
-    await refreshCommunity(env, NOW + 6 * HOUR + 20 * 60_000, ok);
+    await updateCommunity(env, NOW + 6 * HOUR + 20 * 60_000, ok);
     expect(reads).toBe(2);
-    await refreshCommunity(env, NOW + 6 * HOUR + 31 * 60_000, ok);
+    await updateCommunity(env, NOW + 6 * HOUR + 31 * 60_000, ok);
     expect(reads).toBe(3);
   });
 });

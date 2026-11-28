@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
 import { applyUpdate, threadLink } from "../src/attachments";
 import * as db from "../src/db";
-import { handleRead } from "../src/flows";
-import { midKey, react, sendText } from "../src/meta";
+import { onReadReceipt } from "../src/flows";
+import { midKey, react, deliverText } from "../src/meta";
 import { groupId } from "../src/sync";
 
 // Instagram glues base64 chunks together, so the numbers sit at an offset. Same shape here, made-up numbers.
@@ -69,7 +69,7 @@ describe("message ids from either login", () => {
       d.prepare(`INSERT INTO flow_sends (trigger_id, subscriber_id, status, created_at) VALUES (1, ?1, 'sent', ?2)`).bind(LEAD, t).run();
     await send(T0 - 1000); // before the message they read: opened
     await send(T0 + 1000); // after it: not opened yet, though before the read itself
-    await handleRead(d, { lead_id: LEAD, mid: newMid(), at: T0 + 5000 });
+    await onReadReceipt(d, { lead_id: LEAD, mid: newMid(), at: T0 + 5000 });
     const { results } = await d.prepare(`SELECT seen_at FROM flow_sends ORDER BY id`).all<{ seen_at: number | null }>();
     expect(results.map((r) => r.seen_at)).toEqual([T0 + 5000, null]);
   });
@@ -80,7 +80,7 @@ describe("message ids from either login", () => {
     const sql: string[] = [];
     const spy = { prepare: (q: string) => (sql.push(q), d.prepare(q)), batch: d.batch.bind(d) } as unknown as D1Database;
     await applyUpdate(spy, { kind: "reaction", mid: newMid(), who: "lead", emoji: "🔥" }, T0);
-    await handleRead(spy, { lead_id: LEAD, mid: newMid(), at: T0 });
+    await onReadReceipt(spy, { lead_id: LEAD, mid: newMid(), at: T0 });
     const lookups = sql.filter((q) => /FROM messages|UPDATE messages/.test(q) && q.includes("mkey"));
     expect(lookups.length).toBe(2);
     for (const q of lookups) {
@@ -96,7 +96,7 @@ describe("message ids from either login", () => {
     const d = makeD1();
     await d.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at) VALUES (?1, 'bot', 'sent via manychat', ?2)`).bind(LEAD, T0).run();
     await db.fillMessageKeys(d); // the watermark passes it while it has no id
-    await db.recordEcho(d, LEAD, "sent via manychat", oldMid(), T0 + 1000); // its echo brings the id
+    await db.storeEcho(d, LEAD, "sent via manychat", oldMid(), T0 + 1000); // its echo brings the id
     await applyUpdate(d, { kind: "reaction", mid: newMid(), who: "lead", emoji: "🔥" }, T0);
     expect(await d.prepare(`SELECT mkey, reactions FROM messages`).first()).toEqual({ mkey: KEY, reactions: '{"lead":"🔥"}' });
   });
@@ -110,13 +110,13 @@ describe("message ids from either login", () => {
   it("an id from the other login is never sent back to Instagram, either way: the quote is dropped, a reaction refused", async () => {
     const bodies: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => (bodies.push(String(init?.body)), Response.json({ message_id: "x" }))));
-    await sendText("IGAAtoken", LEAD, "hi", oldMid());
+    await deliverText("IGAAtoken", LEAD, "hi", oldMid());
     expect(bodies.pop()).toContain('"reply_to"'); // Instagram Login: its own ids, as before
-    await sendText("IGAAtoken", LEAD, "hi", newMid()); // after going back: a Unified id it never gave out
+    await deliverText("IGAAtoken", LEAD, "hi", newMid()); // after going back: a Unified id it never gave out
     expect(bodies.pop()).not.toContain('"reply_to"');
-    await sendText("EAAtoken", LEAD, "hi", oldMid());
+    await deliverText("EAAtoken", LEAD, "hi", oldMid());
     expect(bodies.pop()).not.toContain('"reply_to"');
-    await sendText("EAAtoken", LEAD, "hi", newMid());
+    await deliverText("EAAtoken", LEAD, "hi", newMid());
     expect(bodies.pop()).toContain('"reply_to"');
     await expect(react("EAAtoken", LEAD, oldMid(), "❤️")).rejects.toThrow(/the other login/);
     await expect(react("IGAAtoken", LEAD, newMid(), "❤️")).rejects.toThrow(/the other login/);
@@ -127,11 +127,11 @@ describe("message ids from either login", () => {
   it("the same message arriving under both logins' ids is stored once: theirs, and our own send's echo", async () => {
     const d = makeD1();
     const lead = { subscriber_id: LEAD, username: null, first_name: null, text: "hey" };
-    expect(await db.recordInbound(d, { ...lead, mid: oldMid() }, T0)).toBe(true);
-    expect(await db.recordInbound(d, { ...lead, mid: newMid() }, T0 + 5 * 60_000)).toBe(false); // past the text-dupe window too
+    expect(await db.storeInbound(d, { ...lead, mid: oldMid() }, T0)).toBe(true);
+    expect(await db.storeInbound(d, { ...lead, mid: newMid() }, T0 + 5 * 60_000)).toBe(false); // past the text-dupe window too
     const ours = KEY.replace(/42:/, "43:");
     await d.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid, mkey) VALUES (?1, 'bot', 'yo', ?2, ?3, ?4)`).bind(LEAD, T0, oldMid(ours), ours).run();
-    expect(await db.recordEcho(d, LEAD, "yo", newMid(ours), T0 + 1000)).toBe(false); // ours: no second row, no "someone answered"
+    expect(await db.storeEcho(d, LEAD, "yo", newMid(ours), T0 + 1000)).toBe(false); // ours: no second row, no "someone answered"
     expect((await d.prepare(`SELECT COUNT(*) AS n FROM messages`).first<{ n: number }>())!.n).toBe(2);
   });
 });

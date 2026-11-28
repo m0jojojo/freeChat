@@ -1,7 +1,7 @@
 // Link click tracking: with track_links on, {{SKOOL_LINK}} goes out as <worker>/l/<code>. Opening it logs the click
 // against the lead and 302s to the real Skool link.
 
-import { fillLink } from "./manychat";
+import { injectLink } from "./manychat";
 import { getConfig } from "./settings";
 import type { Env } from "./setter";
 
@@ -16,7 +16,7 @@ function newCode(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => abc[b % abc.length]).join("");
 }
 
-export async function trackedLink(db: D1Database, subscriberId: string, url: string, now: number): Promise<string> {
+export async function trackingLink(db: D1Database, subscriberId: string, url: string, now: number): Promise<string> {
   await db
     .prepare(`INSERT OR IGNORE INTO links (code, subscriber_id, url, created_at) VALUES (?1, ?2, ?3, ?4)`)
     .bind(newCode(), subscriberId, url, now)
@@ -59,9 +59,9 @@ export function liveMagnets(db: D1Database): Promise<Magnet[]> {
   return magnets(db, `t.id > 0 AND t.enabled = 1 AND t.deleted_at IS NULL`);
 }
 
-// fillLink, routed through /l/<code> when tracking is on. {{GUIDE_LINK}} becomes their lead magnet's link(s),
+// injectLink, routed through /l/<code> when tracking is on. {{GUIDE_LINK}} becomes their lead magnet's link(s),
 // {{GUIDE_LINK:<id>}} that live automation's.
-export async function fillTracked(env: Env, subscriberId: string, bubbles: string[], now: number): Promise<string[]> {
+export async function injectTracked(env: Env, subscriberId: string, bubbles: string[], now: number): Promise<string[]> {
   if (bubbles.some((b) => b.includes("{{GUIDE_LINK"))) {
     const own = await leadMagnet(env.DB, subscriberId);
     const live = await liveMagnets(env.DB);
@@ -70,10 +70,10 @@ export async function fillTracked(env: Env, subscriberId: string, bubbles: strin
   }
   if (!bubbles.some((b) => b.includes("{{SKOOL_LINK}}"))) return bubbles;
   const c = await getConfig(env);
-  return fillLink(bubbles, c.track_links ? await trackedLink(env.DB, subscriberId, c.skool_link, now) : c.skool_link);
+  return injectLink(bubbles, c.track_links ? await trackingLink(env.DB, subscriberId, c.skool_link, now) : c.skool_link);
 }
 
-export async function handleClick(req: Request, env: Env, code: string, now: number): Promise<Response> {
+export async function onLinkClick(req: Request, env: Env, code: string, now: number): Promise<Response> {
   const link = await env.DB.prepare(`SELECT * FROM links WHERE code = ?1`).bind(code).first<{ code: string; subscriber_id: string; url: string }>();
   if (!link) return Response.redirect((await getConfig(env)).skool_link, 302);
   if (!CRAWLER.test(req.headers.get("User-Agent") ?? "")) {

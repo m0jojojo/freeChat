@@ -11,7 +11,7 @@ import { NEXT_POST, type Trigger } from "./comments";
 import * as db from "./db";
 import { EDITOR_CSS, EDITOR_JS } from "./flow_editor";
 import { saveIceBreakers, saveMenu, testCode } from "./flows";
-import { dmKeywordOwner, dmWords, editorGraph, graphStats, loadGraph, publish, sanitize, STAGES, triggerCfg, triggersOf, validate, type Graph, type Node } from "./graph";
+import { dmKeywordHolder, dmWords, draftGraph, flowGraphStats, readGraph, publish, sanitize, STAGES, triggerCfg, triggerListOf, validate, type Graph, type Node } from "./graph";
 import { fetchAccount, recentMedia, recentStories, type Media, type Story } from "./meta";
 import type { Env } from "./setter";
 import { icon } from "./theme";
@@ -429,8 +429,8 @@ async function listTab(env: Env, u: URLSearchParams, who: Role, label: Map<strin
     }
   }
   // Search covers every folder; otherwise you see the open folder.
-  let list = all.filter((t) => (q ? `${nameOf(t)} ${triggersOf(t).map((x) => x.keyword).join(" ")}`.toLowerCase().includes(q) : (t.folder ?? null) === folder));
-  if (source) list = list.filter((t) => triggersOf(t).some((x) => x.source === source));
+  let list = all.filter((t) => (q ? `${nameOf(t)} ${triggerListOf(t).map((x) => x.keyword).join(" ")}`.toLowerCase().includes(q) : (t.folder ?? null) === folder));
+  if (source) list = list.filter((t) => triggerListOf(t).some((x) => x.source === source));
   if (state === "live") list = list.filter((t) => t.enabled);
   if (state === "draft") list = list.filter((t) => statusOf(t) === "draft" || t.draft);
   if (state === "off") list = list.filter((t) => statusOf(t) === "off");
@@ -466,7 +466,7 @@ ${menuForm(t.id, "delete", "Delete", ` onsubmit="return confirm('Move to Trash?'
       return `<article class="au-row"><span class="cb">${admin ? `<input type="checkbox" name="ids" value="${t.id}" form="bulk" aria-label="Select ${esc(name)}">` : ""}</span>
 <div class="nmc"><a class="nm" href="/admin/flows/${t.id}">${badge(t)}<span>${esc(name)}</span></a></div><span class="sp"></span>
 <div class="mc-num runs">${s.runs.toLocaleString("en-US")}</div><div class="mc-num ctr">${pct(s.clicks, s.runs)}</div><div class="mod">${ago(t.updated_at ?? t.created_at, now)}</div>${menu}
-${triggersOf(t)
+${triggerListOf(t)
   .map((x, i, list) => {
     // One line per trigger, each with its own numbers when there's more than one; the switch is the automation's.
     const n = list.length > 1 ? (s.via?.get(x.id) ?? { runs: 0, clicks: 0 }) : s;
@@ -636,11 +636,11 @@ async function editorPage(env: Env, who: Role, t: Trigger & { draft: string | nu
     hasDraft: Boolean(t.draft),
     ro: who !== "admin",
     link: env.SKOOL_LINK.replace(/^https?:\/\/(www\.)?/, ""),
-    graph: await editorGraph(env.DB, t),
+    graph: await draftGraph(env.DB, t),
     // With unpublished changes waiting, the published view shows what's live, not the draft.
-    published: t.draft ? await loadGraph(env.DB, t) : null,
+    published: t.draft ? await readGraph(env.DB, t) : null,
     metrics: await keyMetrics(env, t.id, who),
-    stats: await graphStats(env.DB, t.id),
+    stats: await flowGraphStats(env.DB, t.id),
     media: media.map((m) => ({ id: m.id, label: `${(m.caption ?? "").replace(/\s+/g, " ").slice(0, 50) || "(no caption)"} · ${m.timestamp?.slice(0, 10) ?? ""}` })),
     stories: stories.map((s) => ({ id: s.id, at: s.timestamp ?? null, video: s.media_type === "VIDEO", img: s.thumbnail_url ?? s.media_url ?? null })),
     automations: autos.map((a) => ({ id: a.id, name: nameOf(a) })),
@@ -770,11 +770,11 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
       return json({ ok: true });
     }
     case "publish": {
-      const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await editorGraph(env.DB, t);
+      const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await draftGraph(env.DB, t);
       const problems = validate(g);
       const rival = g.trigger.source === "comment" && g.trigger.media_id === NEXT_POST ? await waitingForNextPost(env, id) : null;
       if (rival) problems.push(`When...: "${nameOf(rival)}" is already waiting for the next post. Only one automation can wait for it at a time.`);
-      const owner = await dmKeywordOwner(env.DB, id, dmWords([g.trigger, ...g.more]));
+      const owner = await dmKeywordHolder(env.DB, id, dmWords([g.trigger, ...g.more]));
       if (owner) problems.push(dmClash(owner));
       if (problems.length) return json({ ok: false, problems }, 400);
       await publish(env.DB, id, g, now);
@@ -782,7 +782,7 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
     }
     case "test": {
       // A 3-digit code: DM it to the account from anywhere and this automation (as it is in the editor) runs on you.
-      const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await editorGraph(env.DB, t);
+      const g = input?.graph ? sanitize(input.graph, triggerCfg(t)) : await draftGraph(env.DB, t);
       const code = await testCode(env.DB, id, g, now);
       const token = await db.getSetting(env.DB, "ig_token");
       const handle = token ? ((await fetchAccount(token).catch(() => null))?.username ?? null) : null;
@@ -811,7 +811,7 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
       // A draft that was never published has nothing to turn on: Publish does that.
       // A Next Post or Reel trigger switched back on waits for the next post from now, and never while another one waits.
       // Nor while another live automation already answers one of its DM keywords.
-      const owner = t.enabled ? null : await dmKeywordOwner(env.DB, id, dmWords(triggersOf(t)));
+      const owner = t.enabled ? null : await dmKeywordHolder(env.DB, id, dmWords(triggerListOf(t)));
       if (owner && wantsJson) return json({ ok: false, problems: [dmClash(owner)] }, 400);
       const blocked = (!t.enabled && t.media_id === NEXT_POST && (await waitingForNextPost(env, id))) || owner;
       if (statusOf(t) !== "draft" && !blocked) {
@@ -825,7 +825,7 @@ export async function flowsAdminPost(env: Env, req: Request, path: string, who: 
       return wantsJson ? json({ ok: true, status: statusOf(fresh) }) : row[1] === "flows" ? to(`/admin/flows/${id}`) : back();
     }
     case "duplicate": {
-      const g = await editorGraph(env.DB, t);
+      const g = await draftGraph(env.DB, t);
       const copy = await env.DB.prepare(
         `INSERT INTO triggers (source, keyword, name, dm, media_id, public_reply, enabled, folder, draft, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?9) RETURNING id`,

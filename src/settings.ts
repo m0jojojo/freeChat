@@ -52,7 +52,7 @@ export async function saveConfig(db: D1Database, c: Config): Promise<void> {
 
 // The Env every entry point hands down (cron, webhooks, admin): the stored settings layered over the wrangler
 // vars, so setter.ts and comments.ts keep reading env.AUTOPILOT / env.SKOOL_LINK and get the owner's values.
-export async function withSettings(env: Env): Promise<Env> {
+export async function mergeSettings(env: Env): Promise<Env> {
   const c = await getConfig(env);
   return {
     ...env,

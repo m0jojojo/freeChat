@@ -30,7 +30,7 @@ const PAGES: Record<string, [string, string]> = {
   "/data-deletion": ["Data Deletion", DELETION],
 };
 
-export function legalPage(path: string): Response {
+export function policyPage(path: string): Response {
   const [title, body] = PAGES[path] ?? PAGES["/privacy"];
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title>${FAVICON}

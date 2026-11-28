@@ -70,7 +70,7 @@ const DUP_MS = 2 * 60 * 1000;
 export const isTest = (text: string) => /\bsettertest\b/i.test(text);
 
 // Returns false when this message was already recorded (webhook retry, or the other pipe got it first).
-export async function recordInbound(
+export async function storeInbound(
   db: D1Database,
   m: { subscriber_id: string; username: string | null; first_name: string | null; text: string; mid?: string; mc_id?: string; pending?: string },
   now: number,
@@ -120,7 +120,7 @@ export async function recordInbound(
 
 // A message sent from the account by anything other than this Worker (the owner by hand, Manychat).
 // Someone already answered, so a waiting draft is stale. Returns true when it was a message we hadn't recorded.
-export async function recordEcho(db: D1Database, subscriberId: string, text: string, mid: string, now: number): Promise<boolean> {
+export async function storeEcho(db: D1Database, subscriberId: string, text: string, mid: string, now: number): Promise<boolean> {
   // Bubbles we sent through Manychat were stored without a mid; their echo claims the match instead of adding a copy.
   // One batch, so our own insert can't land between the claim and the insert (that doubled bubbles, 2026-10-29).
   // `+mid`: keeps SQLite off the unique mid index, where IS NULL matched every unmatched bubble in the table.
@@ -193,7 +193,7 @@ export const leadSpokeLast = (l: string) => {
 
 // Active leads whose thread ends on an unanswered lead message with no draft yet, quiet for `quietMs`,
 // still inside the 24h window. A handoff doesn't count as an answer: a lead with one is active again only after a resume.
-export async function leadsNeedingDraft(db: D1Database, now: number, quietMs: number, onlyAiOn = false): Promise<Lead[]> {
+export async function leadsAwaitingDraft(db: D1Database, now: number, quietMs: number, onlyAiOn = false): Promise<Lead[]> {
   const { results } = await db
     .prepare(
       `SELECT l.* FROM leads l

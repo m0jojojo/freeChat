@@ -27,7 +27,7 @@ export function useAccount(id: string | null): void {
 // app took are still its own and refuse the new app's messages ("not the thread owner", subcode 2534037), while the
 // old app can still answer in them. graph() sends a refused message once more on it. Null on an install that never moved.
 let other: string | null = null;
-export function useOtherToken(token: string | null): void {
+export function tryAlternateToken(token: string | null): void {
   other = token;
 }
 const NOT_OWNER = /not the thread owner/i;
@@ -80,11 +80,11 @@ const parse = <T>(s: string | null | undefined): T | null => {
   }
 };
 // The login in use is held.
-export const metaHeld = (now = Date.now()) => holds[inUse].until > now;
+export const metaPaused = (now = Date.now()) => holds[inUse].until > now;
 // When every hold is over: where a stopped message waits till (a thread the other login's app owns needs that one).
-export const metaHeldUntil = () => Math.max(holds.ig.until, holds.fb.until);
+export const metaPausedUntil = () => Math.max(holds.ig.until, holds.fb.until);
 // Held, or the budget was past BUSY_PCT within the last 5 minutes.
-export const metaBusy = (now = Date.now()) => metaHeld(now) || (usage.pct >= BUSY_PCT && now - usage.at < 5 * 60_000);
+export const metaOverloaded = (now = Date.now()) => metaPaused(now) || (usage.pct >= BUSY_PCT && now - usage.at < 5 * 60_000);
 export const metaUsage = () => ({ ...usage });
 
 const saveSetting = (key: string, value: string) =>
@@ -179,7 +179,7 @@ export const otherLoginMid = (mid: string, token: string | null | undefined) => 
 // one of the two, so reading both counts nothing twice. Seen live 2026-11-27: taps and DMs in threads the old app owned
 // never reached the new app until it subscribed to standby.
 export type Routed<T> = { messaging?: T[]; standby?: T[] };
-export const messagingOf = <T>(entry: Routed<T>): T[] => [...(entry.messaging ?? []), ...(entry.standby ?? [])];
+export const messagingEntries = <T>(entry: Routed<T>): T[] => [...(entry.messaging ?? []), ...(entry.standby ?? [])];
 
 export async function hmacHex(secret: string, body: string): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -188,7 +188,7 @@ export async function hmacHex(secret: string, body: string): Promise<string> {
 }
 
 // X-Hub-Signature-256: "sha256=<hex>" over the raw body with the app secret.
-export async function verifySignature(secret: string, body: string, header: string | null): Promise<boolean> {
+export async function checkSignature(secret: string, body: string, header: string | null): Promise<boolean> {
   if (!secret || !header?.startsWith("sha256=")) return false;
   const expected = await hmacHex(secret, body);
   const got = header.slice(7);
@@ -331,7 +331,7 @@ export function parseParts(payload: unknown): Map<string, Part[]> {
   const p = payload as { object?: string; entry?: Routed<{ message?: RawMessaging["message"] & { reply_to?: { story?: { url?: string; id?: string } } } }>[] };
   if (p?.object !== "instagram" || !Array.isArray(p.entry)) return out;
   for (const entry of p.entry) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const m = ev.message;
       if (!m?.mid || m.is_deleted) continue;
       const parts = webhookParts(m);
@@ -343,12 +343,12 @@ export function parseParts(payload: unknown): Map<string, Part[]> {
 
 // mid -> the mid it replies to (swipe-to-reply), for theirs and for echoes of ours. Only the webhook says this: reading
 // a message back through the API has no reply field, so it's saved now or never.
-export function parseReplies(payload: unknown): Map<string, string> {
+export function decodeReplies(payload: unknown): Map<string, string> {
   const out = new Map<string, string>();
   const p = payload as { object?: string; entry?: Routed<RawMessaging>[] };
   if (p?.object !== "instagram" || !Array.isArray(p.entry)) return out;
   for (const entry of p.entry) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const m = ev.message;
       const to = m?.reply_to?.mid;
       if (m?.mid && !m.is_deleted && typeof to === "string" && to && to !== m.mid) out.set(m.mid, to);
@@ -358,7 +358,7 @@ export function parseReplies(payload: unknown): Map<string, string> {
 }
 
 // Reactions, edits and unsends: small updates to a message we already have.
-export function parseMessageUpdates(payload: unknown): MessageUpdate[] {
+export function decodeMessageUpdates(payload: unknown): MessageUpdate[] {
   const p = payload as {
     object?: string;
     entry?: (Routed<{
@@ -371,7 +371,7 @@ export function parseMessageUpdates(payload: unknown): MessageUpdate[] {
   if (p?.object !== "instagram" || !Array.isArray(p.entry)) return [];
   const out: MessageUpdate[] = [];
   for (const entry of p.entry) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       if (ev.reaction?.mid) {
         const who = ev.sender?.id && ev.sender.id === entry.id ? "you" : "lead";
         out.push({ kind: "reaction", mid: ev.reaction.mid, who, emoji: ev.reaction.action === "unreact" ? null : asEmoji(ev.reaction.emoji ?? "\u2764") });
@@ -383,12 +383,12 @@ export function parseMessageUpdates(payload: unknown): MessageUpdate[] {
   return out;
 }
 
-export function parseWebhook(payload: unknown): MetaEvent[] {
+export function decodeWebhook(payload: unknown): MetaEvent[] {
   const p = payload as { object?: string; entry?: (Routed<RawMessaging> & { id?: string })[] };
   if (p?.object !== "instagram" || !Array.isArray(p.entry)) return [];
   const events: MetaEvent[] = [];
   for (const entry of p.entry) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const m = ev.message;
       if (!m?.mid || m.is_deleted || m.is_unsupported) continue;
       const text = describe(m);
@@ -425,7 +425,7 @@ interface RawChange {
 }
 
 // "comments" and "live_comments" webhook changes. Skips the account's own comments (including our public replies).
-export function parseComments(payload: unknown): MetaComment[] {
+export function decodeComments(payload: unknown): MetaComment[] {
   const p = payload as { object?: string; entry?: { id?: string; changes?: RawChange[] }[] };
   if (p?.object !== "instagram" || !Array.isArray(p.entry)) return [];
   const out: MetaComment[] = [];
@@ -443,7 +443,7 @@ export function parseComments(payload: unknown): MetaComment[] {
 
 export const graph = <T>(path: string, init?: RequestInit): Promise<T> => call<T>(path, init, false);
 // Logging in and connecting: never waits on the hold (signing in, or going back to the other login, mid-limit).
-export const graphUnheld = <T>(path: string, init?: RequestInit): Promise<T> => call<T>(path, init, true);
+export const graphDirect = <T>(path: string, init?: RequestInit): Promise<T> => call<T>(path, init, true);
 
 async function call<T>(path: string, init: RequestInit | undefined, unheld: boolean): Promise<T> {
   // The host follows the call's own token (the Authorization header, or access_token in the query); paging links come
@@ -496,7 +496,7 @@ function forOther(body: RequestInit["body"], token: string): RequestInit["body"]
 }
 
 // `replyTo` quotes one of the thread's messages above the text, like swiping to reply in the app.
-export async function sendText(token: string, leadId: string, text: string, replyTo?: string): Promise<string> {
+export async function deliverText(token: string, leadId: string, text: string, replyTo?: string): Promise<string> {
   const body = await graph<{ message_id: string }>("/me/messages", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -529,7 +529,7 @@ export async function react(token: string, leadId: string, mid: string, emoji: s
 }
 
 // Private reply: a DM to whoever left the comment. One per comment, within 7 days of it.
-export async function privateReply(token: string, commentId: string, text: string): Promise<{ lead_id: string; mid: string }> {
+export async function sendPrivateReply(token: string, commentId: string, text: string): Promise<{ lead_id: string; mid: string }> {
   const body = await graph<{ recipient_id: string; message_id: string }>("/me/messages", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -538,7 +538,7 @@ export async function privateReply(token: string, commentId: string, text: strin
   return { lead_id: body.recipient_id, mid: body.message_id };
 }
 
-export async function replyToComment(token: string, commentId: string, text: string): Promise<void> {
+export async function answerComment(token: string, commentId: string, text: string): Promise<void> {
   await graph(`/${commentId}/replies?${new URLSearchParams({ message: text })}`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
 }
 
@@ -626,24 +626,24 @@ export async function exchangeCode(appId: string, secret: string, redirectUri: s
   return { token: long.access_token, userId: String(short.user_id) };
 }
 
-export async function refreshToken(token: string): Promise<string> {
+export async function renewToken(token: string): Promise<string> {
   const r = await fetch(`https://graph.instagram.com/refresh_access_token?${new URLSearchParams({ grant_type: "ig_refresh_token", access_token: token })}`);
   const body = (await r.json()) as { access_token?: string };
   if (!body.access_token) throw new Error(`token refresh failed: ${r.status}`);
   return body.access_token;
 }
 
-// Unified login adds standby: the events of threads another app owns (messagingOf).
+// Unified login adds standby: the events of threads another app owns (messagingEntries).
 export async function subscribe(token: string): Promise<void> {
   const fields = `messages,messaging_postbacks,messaging_seen,comments,live_comments${unifiedToken(token) ? ",standby" : ""}`;
-  await graphUnheld(`/me/subscribed_apps?${new URLSearchParams({ subscribed_fields: fields, access_token: token })}`, { method: "POST" });
+  await graphDirect(`/me/subscribed_apps?${new URLSearchParams({ subscribed_fields: fields, access_token: token })}`, { method: "POST" });
 }
 
 // The other login's app, once the account has moved: its taps. A tap goes to the app that owns the thread, which for a
 // day is often the old one; src/index.ts takes the old app's taps and nothing else from it, so whatever else it stays
 // subscribed to is acknowledged and dropped.
 export async function subscribeTaps(token: string): Promise<void> {
-  await graphUnheld(`/me/subscribed_apps?${new URLSearchParams({ subscribed_fields: "messaging_postbacks", access_token: token })}`, { method: "POST" });
+  await graphDirect(`/me/subscribed_apps?${new URLSearchParams({ subscribed_fields: "messaging_postbacks", access_token: token })}`, { method: "POST" });
 }
 
 // Unified login: was the Facebook Page the account is linked to shared at login? Without it Meta delivers comments but

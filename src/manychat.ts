@@ -11,7 +11,7 @@ export interface Inbound {
 
 // External Request body: {"subscriber_id":"{{user_id}}","username":"{{instagram_username}}",
 // "first_name":"{{first_name}}","text":"{{last_input_text}}"}. Unfilled Manychat vars arrive as "" or the raw {{tag}}.
-export function parseInbound(body: unknown): Inbound | null {
+export function decodeInbound(body: unknown): Inbound | null {
   if (!body || typeof body !== "object") return null;
   const b = body as Record<string, unknown>;
   const clean = (v: unknown) => {
@@ -57,11 +57,11 @@ export async function findByIgId(apiKey: string, igId: string, name: string | nu
   return hit ? String(hit.id) : null;
 }
 
-export function fillLink(bubbles: string[], link: string): string[] {
+export function injectLink(bubbles: string[], link: string): string[] {
   return bubbles.map((b) => b.replaceAll("{{SKOOL_LINK}}", link));
 }
 
-export async function sendBubbles(apiKey: string, subscriberId: string, bubbles: string[]): Promise<void> {
+export async function deliverBubbles(apiKey: string, subscriberId: string, bubbles: string[]): Promise<void> {
   const res = await fetch("https://api.manychat.com/fb/sending/sendContent", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },

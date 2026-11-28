@@ -8,7 +8,7 @@ import { SYSTEM_PROMPT } from "./prompt";
 const TEMPLATE = /<<FILL/; // a blank left in the script or the product facts
 
 // Why the AI can't run yet, in the console's words; null when it can.
-export function aiBlocker(env: { ANTHROPIC_API_KEY?: string }, script: string = SYSTEM_PROMPT + KNOWLEDGE): string | null {
+export function assistantGate(env: { ANTHROPIC_API_KEY?: string }, script: string = SYSTEM_PROMPT + KNOWLEDGE): string | null {
   if (TEMPLATE.test(script)) {
     return "The AI's script isn't written yet. Fill in the blanks in src/prompt.ts and src/knowledge.ts (what you sell, how you talk), then deploy again.";
   }

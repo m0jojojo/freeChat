@@ -3,16 +3,16 @@ import { makeD1 } from "./d1shim";
 
 vi.mock("../src/brain", async (orig) => ({ ...(await orig<typeof import("../src/brain")>()), decide: vi.fn() }));
 
-import { DISCLOSURE, handleEcho, resumeManualPauses } from "../src/autonomy";
+import { DISCLOSURE, onEcho, resumeManualPauses } from "../src/autonomy";
 import { decide, FOLLOW_UP_ASK } from "../src/brain";
 import * as db from "../src/db";
 import { replySoon } from "../src/fastpath";
 import { describeImage, enrichPending, enrichText, pendingMedia } from "../src/media";
 import type { Part } from "../src/attachments";
 import worker from "../src/index";
-import { hmacHex, parseWebhook, type MetaEvent } from "../src/meta";
-import { handleAdminPost } from "../src/admin";
-import { autopilotDelayMs, draftFor, pace, runSendJobs, sendDraft, tick, typingMs, type Env, type SendJob } from "../src/setter";
+import { hmacHex, decodeWebhook, type MetaEvent } from "../src/meta";
+import { adminPostRoute } from "../src/admin";
+import { autopilotDelayMs, draftFor, pace, processSendJobs, deliverDraft, tick, typingDelayMs, type Env, type SendJob } from "../src/setter";
 
 const ME = "17840000000000001";
 const LEAD = "990011";
@@ -50,7 +50,7 @@ async function connected(over: Partial<Env> = {}): Promise<Env> {
 }
 
 const inbound = (env: Env, text: string, at: number, mid?: string) =>
-  db.recordInbound(env.DB, { subscriber_id: LEAD, username: "lead1", first_name: "Sam", text, mid }, at);
+  db.storeInbound(env.DB, { subscriber_id: LEAD, username: "lead1", first_name: "Sam", text, mid }, at);
 const echo = (text: string, mid: string, at: number, app_id: string | null = null): MetaEvent => ({
   kind: "echo",
   lead_id: LEAD,
@@ -97,14 +97,14 @@ async function replied(env: Env): Promise<void> {
   await inbound(env, "hey", T0);
   await tick(env, T0 + MIN);
   const [d] = await drafts(env);
-  await sendDraft(env, d, T0 + MIN);
+  await deliverDraft(env, d, T0 + MIN);
 }
 
 describe("auto-pause on manual reply", () => {
   it("a hand-sent DM pauses the thread and it resumes after the configured hours", async () => {
     const env = await connected();
     await replied(env);
-    await handleEcho(env.DB, echo("yo its owner, real me", "hand-1", T0 + 10 * MIN));
+    await onEcho(env.DB, echo("yo its owner, real me", "hand-1", T0 + 10 * MIN));
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "manual_reply", paused_at: T0 + 10 * MIN, followup_due_at: null });
 
     // The lead answers while the owner is on it: the AI stays out.
@@ -113,7 +113,7 @@ describe("auto-pause on manual reply", () => {
     expect(decide).toHaveBeenCalledTimes(1);
 
     // Another hand-sent DM restarts the clock (default 6h).
-    await handleEcho(env.DB, echo("so what are u building", "hand-2", T0 + 2 * HOUR));
+    await onEcho(env.DB, echo("so what are u building", "hand-2", T0 + 2 * HOUR));
     await tick(env, T0 + 6 * HOUR + 30 * MIN);
     expect((await lead(env)).status).toBe("paused");
     await tick(env, T0 + 8 * HOUR + MIN);
@@ -124,11 +124,11 @@ describe("auto-pause on manual reply", () => {
     const env = await connected();
     await replied(env);
     const magnet = "Awesome, here you go! 👇\n\nhttps://creator-economy.notion.site/Background-Music-Library";
-    for (const other of ["a", "b", "c"]) await db.recordEcho(env.DB, other, magnet, `mc-${other}`, T0);
-    await handleEcho(env.DB, echo(magnet, "mc-lead", T0 + 5 * MIN));
-    await handleEcho(env.DB, echo("[template] Send the Link! 🔗", "mc-card", T0 + 6 * MIN));
+    for (const other of ["a", "b", "c"]) await db.storeEcho(env.DB, other, magnet, `mc-${other}`, T0);
+    await onEcho(env.DB, echo(magnet, "mc-lead", T0 + 5 * MIN));
+    await onEcho(env.DB, echo("[template] Send the Link! 🔗", "mc-card", T0 + 6 * MIN));
     expect((await lead(env)).status).toBe("active");
-    await handleEcho(env.DB, echo(magnet.replace("Awesome", "ok"), "hand-1", T0 + 7 * MIN)); // only 0 others got this one
+    await onEcho(env.DB, echo(magnet.replace("Awesome", "ok"), "hand-1", T0 + 7 * MIN)); // only 0 others got this one
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "manual_reply" });
   });
 
@@ -136,7 +136,7 @@ describe("auto-pause on manual reply", () => {
     const env = await connected();
     await db.setSetting(env.DB, "auto_resume_hours", "2");
     await replied(env);
-    await handleEcho(env.DB, echo("one sec", "hand-1", T0 + 5 * MIN));
+    await onEcho(env.DB, echo("one sec", "hand-1", T0 + 5 * MIN));
     await inbound(env, "ok whats the price", T0 + 6 * MIN);
     await tick(env, T0 + 2 * HOUR + 6 * MIN);
     expect(decide).toHaveBeenCalledTimes(2);
@@ -146,13 +146,13 @@ describe("auto-pause on manual reply", () => {
     const off = await connected();
     await db.setSetting(off.DB, "pause_on_manual_reply", "false");
     await replied(off);
-    await handleEcho(off.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
+    await onEcho(off.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
     expect((await lead(off)).status).toBe("active");
 
     const forever = await connected();
     await db.setSetting(forever.DB, "auto_resume_hours", "0");
     await replied(forever);
-    await handleEcho(forever.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
+    await onEcho(forever.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
     await resumeManualPauses(forever.DB, T0 + 100 * HOUR);
     expect((await lead(forever)).status).toBe("paused");
   });
@@ -160,21 +160,21 @@ describe("auto-pause on manual reply", () => {
   it("pauses the owner set themselves, handoffs and flags are never auto-resumed or overwritten", async () => {
     const env = await connected();
     await replied(env);
-    await handleAdminPost(env, new Request(`https://x/admin/leads/${LEAD}/pause`, { method: "POST" }), `/admin/leads/${LEAD}/pause`);
+    await adminPostRoute(env, new Request(`https://x/admin/leads/${LEAD}/pause`, { method: "POST" }), `/admin/leads/${LEAD}/pause`);
     expect((await lead(env)).paused_reason).toBe("admin");
-    await handleEcho(env.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
+    await onEcho(env.DB, echo("by hand", "hand-1", T0 + 5 * MIN));
     await tick(env, T0 + 20 * HOUR);
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "admin" });
 
     // Resume clears it.
-    await handleAdminPost(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
+    await adminPostRoute(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
     expect(await lead(env)).toMatchObject({ status: "active", paused_reason: null });
 
     vi.mocked(decide).mockResolvedValue({ action: "handoff", bubbles: [], stage: "lead", note: "wants a call" });
     await inbound(env, "can we hop on a call", T0 + 21 * HOUR);
     await tick(env, T0 + 21 * HOUR + MIN);
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "handoff" });
-    await handleEcho(env.DB, echo("sure lemme check", "hand-2", T0 + 21 * HOUR + 2 * MIN));
+    await onEcho(env.DB, echo("sure lemme check", "hand-2", T0 + 21 * HOUR + 2 * MIN));
     await resumeManualPauses(env.DB, T0 + 100 * HOUR);
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "handoff" });
   });
@@ -187,7 +187,7 @@ describe("auto-pause on manual reply", () => {
     await tick(env, T0 + 2 * HOUR + MIN);
     expect(await lead(env)).toMatchObject({ status: "paused", paused_reason: "handoff" });
 
-    await handleAdminPost(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
+    await adminPostRoute(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["yep all of em"], stage: "lead", note: "" });
     await tick(env, T0 + 2 * HOUR + 2 * MIN);
     const all = await drafts(env);
@@ -208,7 +208,7 @@ describe("auto-pause on manual reply", () => {
     await tick(env, T0 + 10 * MIN);
     expect(sentTexts()).toHaveLength(1);
 
-    await handleAdminPost(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
+    await adminPostRoute(env, new Request(`https://x/admin/leads/${LEAD}/resume`, { method: "POST" }), `/admin/leads/${LEAD}/resume`);
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["tue and thu 4-5pm central on zoom"], stage: "pitch", note: "" });
     await tick(env, T0 + 11 * MIN);
     await tick(env, T0 + 12 * MIN);
@@ -220,7 +220,7 @@ describe("auto-pause on manual reply", () => {
     await tick(env, T0 + 21 * MIN);
     await tick(env, T0 + 22 * MIN);
     expect(await waiting()).toBe(1);
-    await handleEcho(env.DB, echo("no refunds but u can cancel anytime", "hand-9", T0 + 25 * MIN));
+    await onEcho(env.DB, echo("no refunds but u can cancel anytime", "hand-9", T0 + 25 * MIN));
     expect(await waiting()).toBe(0);
   });
 
@@ -239,8 +239,8 @@ describe("auto-pause on manual reply", () => {
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     // Meta delivers the echo while the Send API call is still in flight.
-    onSend = (text, mid) => handleEcho(env.DB, echo(text, mid, T0 + MIN));
-    await sendDraft(env, (await drafts(env))[0], T0 + MIN);
+    onSend = (text, mid) => onEcho(env.DB, echo(text, mid, T0 + MIN));
+    await deliverDraft(env, (await drafts(env))[0], T0 + MIN);
     expect((await lead(env)).status).toBe("active");
     expect((await db.history(env.DB, LEAD)).map((m) => m.text)).toEqual(["hey", "yooo", "whats ur biz rn?"]);
   });
@@ -248,7 +248,7 @@ describe("auto-pause on manual reply", () => {
   it("an echo sent by another app (Manychat) is not a manual reply", async () => {
     const env = await connected();
     await replied(env);
-    await handleEcho(env.DB, echo("here's the guide", "mc-1", T0 + 5 * MIN, "1234"));
+    await onEcho(env.DB, echo("here's the guide", "mc-1", T0 + 5 * MIN, "1234"));
     expect(await lead(env)).toMatchObject({ status: "active", followup_due_at: null });
   });
 
@@ -308,25 +308,25 @@ describe("follow-ups", () => {
     const env = await connected();
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
-    await sendDraft(env, (await drafts(env))[0], T0 + 18 * HOUR); // approved late
+    await deliverDraft(env, (await drafts(env))[0], T0 + 18 * HOUR); // approved late
     expect((await lead(env)).followup_due_at).toBeNull();
   });
 
-  it("a pending nudge still expires when the 24h window closes, and sendDraft refuses it", async () => {
+  it("a pending nudge still expires when the 24h window closes, and deliverDraft refuses it", async () => {
     const env = await connected();
     await replied(env);
     await tick(env, T0 + 3 * HOUR + MIN);
     const nudge = (await drafts(env))[1];
     await tick(env, T0 + 24 * HOUR + MIN);
     expect((await db.getDraft(env.DB, nudge.id))?.status).toBe("expired");
-    await sendDraft(env, { ...nudge, status: "pending" }, T0 + 24 * HOUR + MIN);
+    await deliverDraft(env, { ...nudge, status: "pending" }, T0 + 24 * HOUR + MIN);
     expect(sends).toHaveLength(2); // only the first reply's two bubbles
   });
 
   it("is cancelled by a lead message, an echo, a pause, a flag or a stop", async () => {
     const cases: [string, (env: Env) => Promise<void>][] = [
       ["lead message", async (env) => void (await inbound(env, "sorry was busy", T0 + HOUR))],
-      ["echo", (env) => handleEcho(env.DB, echo("yo", "hand-1", T0 + HOUR))],
+      ["echo", (env) => onEcho(env.DB, echo("yo", "hand-1", T0 + HOUR))],
       ["pause", (env) => db.setLeadStatus(env.DB, LEAD, "paused")],
       ["flag", (env) => db.setLeadStatus(env.DB, LEAD, "flagged")],
       ["stop", (env) => db.setLeadStatus(env.DB, LEAD, "done")],
@@ -420,7 +420,7 @@ describe("autopilot", () => {
     await inbound(env, "hey", T0);
     await tick(env, T0 + MIN);
     const [d] = await drafts(env);
-    await Promise.all([sendDraft(env, d, T0 + 2 * MIN), sendDraft(env, d, T0 + 2 * MIN)]);
+    await Promise.all([deliverDraft(env, d, T0 + 2 * MIN), deliverDraft(env, d, T0 + 2 * MIN)]);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
   });
 
@@ -438,7 +438,7 @@ describe("autopilot", () => {
     const env = await connected();
     await inbound(env, "hey", T0);
     vi.mocked(decide).mockImplementation(async () => {
-      await handleEcho(env.DB, echo("hey hey", "hand-1", T0 + MIN)); // The owner answers while the model thinks
+      await onEcho(env.DB, echo("hey hey", "hand-1", T0 + MIN)); // The owner answers while the model thinks
       return { action: "reply", bubbles: ["yooo"], stage: "lead", note: "" };
     });
     expect(await draftFor(env, await lead(env), T0 + MIN)).toBeNull();
@@ -451,7 +451,7 @@ describe("voice notes and images", () => {
   const IMAGE = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=2";
 
   it("parses attachment URLs from the webhook", () => {
-    const [ev] = parseWebhook({
+    const [ev] = decodeWebhook({
       object: "instagram",
       entry: [
         {
@@ -641,7 +641,7 @@ describe("AI on for one thread (master switch off)", () => {
   it("drafts and sends only on the thread the owner switched on", async () => {
     const env = await connected({ AUTOPILOT: "false" });
     await inbound(env, "how much is it", T0);
-    await db.recordInbound(env.DB, { subscriber_id: "other", username: "o", first_name: "O", text: "yo", mid: undefined }, T0);
+    await db.storeInbound(env.DB, { subscriber_id: "other", username: "o", first_name: "O", text: "yo", mid: undefined }, T0);
     await tick(env, T0 + MIN);
     expect(decide).not.toHaveBeenCalled();
 
@@ -657,7 +657,7 @@ describe("AI on for one thread (master switch off)", () => {
   it("switching on when we spoke last nudges on the next tick; switching off drops what was queued", async () => {
     const env = await connected({ AUTOPILOT: "false" });
     await inbound(env, "sick thanks", T0);
-    await handleEcho(env.DB, echo("did u check it out?", "mc-1", T0 + MIN, "manychat"));
+    await onEcho(env.DB, echo("did u check it out?", "mc-1", T0 + MIN, "manychat"));
     await toggle(env);
     expect((await lead(env)).followup_due_at).not.toBeNull();
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["what u building rn?"], stage: "lead", note: "" });
@@ -709,13 +709,13 @@ describe("threads Manychat owns", () => {
       "fetch",
       vi.fn(async (url: string) => {
         // The first bubble's echo beats the insert that follows the send; the second's comes after it.
-        if (url.endsWith("/fb/sending/sendContent")) await handleEcho(env.DB, echo("yooo", "mc-echo-1", T0 + 2 * MIN + 500));
+        if (url.endsWith("/fb/sending/sendContent")) await onEcho(env.DB, echo("yooo", "mc-echo-1", T0 + 2 * MIN + 500));
         return Response.json({ status: "success" });
       }),
     );
     await tick(env, T0 + MIN);
     await tick(env, T0 + 2 * MIN);
-    await handleEcho(env.DB, echo("whats ur biz rn?", "mc-echo-2", T0 + 2 * MIN + 900));
+    await onEcho(env.DB, echo("whats ur biz rn?", "mc-echo-2", T0 + 2 * MIN + 900));
     const { results } = await env.DB.prepare(`SELECT text, mid FROM messages WHERE role = 'bot' ORDER BY text`).all<{ text: string; mid: string }>();
     expect(results).toEqual([
       { text: "whats ur biz rn?", mid: "mc-echo-2" },
@@ -731,7 +731,7 @@ describe("echo of our own send without its outbox row", () => {
     await replied(env);
     await env.DB.prepare(`DELETE FROM outbox`).run();
     await env.DB.prepare(`DELETE FROM messages WHERE role = 'bot'`).run(); // the echo lands before our own insert
-    await handleEcho(env.DB, echo("whats ur biz rn?", "late-echo", T0 + MIN + 2000));
+    await onEcho(env.DB, echo("whats ur biz rn?", "late-echo", T0 + MIN + 2000));
     expect((await lead(env)).status).toBe("active");
   });
 });
@@ -796,9 +796,9 @@ describe("human pacing", () => {
       await tick(env, T0 + 2 * MIN);
       expect(log).toEqual(["mark_seen", "typing_on", "text:yooo", "typing_on", "text:whats ur biz rn?"]);
       expect(naps).toHaveLength(3); // the read pause + one typing pause per bubble
-      expect(typingMs("yooo", 0.5)).toBe(1000);
-      expect(typingMs("x".repeat(40), 0.5)).toBe(4800); // 100 words a minute
-      expect(typingMs("x".repeat(500), 0.5)).toBe(20_000);
+      expect(typingDelayMs("yooo", 0.5)).toBe(1000);
+      expect(typingDelayMs("x".repeat(40), 0.5)).toBe(4800); // 100 words a minute
+      expect(typingDelayMs("x".repeat(500), 0.5)).toBe(20_000);
     } finally {
       pace.sleep = real;
     }
@@ -834,7 +834,7 @@ describe("human pacing", () => {
     const typed: number[] = [];
     pace.sleep = async (ms) => void typed.push(ms);
     try {
-      await runSendJobs(env, [{ ...jobs[0], typing_at: Date.now() - 30_000 }]); // the model took longer than the typing
+      await processSendJobs(env, [{ ...jobs[0], typing_at: Date.now() - 30_000 }]); // the model took longer than the typing
       expect(log.slice(3)).toEqual(["typing_on", "text:yooo"]); // no second "seen", no read pause
       expect(typed).toEqual([0]);
     } finally {
@@ -905,7 +905,7 @@ describe("human pacing", () => {
     const jobs: SendJob[] = [];
     const env = await connected({ AUTOPILOT: "true", TYPING: "true", SEND_QUEUE: { send: async (j: SendJob) => void jobs.push(j) } as unknown as Queue<SendJob> });
     await inbound(env, "hey", T0);
-    await db.recordInbound(env.DB, { subscriber_id: "other", username: "o", first_name: "Ola", text: "yo", mid: "o1" }, T0);
+    await db.storeInbound(env.DB, { subscriber_id: "other", username: "o", first_name: "Ola", text: "yo", mid: "o1" }, T0);
     await tick(env, T0 + MIN);
     await tick(env, T0 + MIN + 10_000);
     expect(jobs).toHaveLength(2);
@@ -918,7 +918,7 @@ describe("human pacing", () => {
       typing--;
     };
     try {
-      await runSendJobs(env, jobs);
+      await processSendJobs(env, jobs);
     } finally {
       pace.sleep = real;
     }
@@ -934,7 +934,7 @@ describe("human pacing", () => {
     await tick(env, T0 + MIN + 10_000);
     expect(sentTexts()).toEqual([]);
     expect(jobs).toHaveLength(1);
-    await runSendJobs(env, [jobs[0], jobs[0]]);
+    await processSendJobs(env, [jobs[0], jobs[0]]);
     expect(sentTexts()).toEqual(["yooo", "whats ur biz rn?"]);
   });
 });
@@ -948,9 +948,9 @@ describe("a send that dies mid-reply", () => {
     await tick(env, T0 + MIN);
     onSend = async (text, mid) => {
       if (text.startsWith("hows")) return new Promise(() => {}); // the job never comes back
-      await handleEcho(env.DB, echo(text, mid, T0 + MIN));
+      await onEcho(env.DB, echo(text, mid, T0 + MIN));
     };
-    void sendDraft(env, (await drafts(env))[0], T0 + MIN);
+    void deliverDraft(env, (await drafts(env))[0], T0 + MIN);
     await vi.waitFor(() => expect(sentTexts()).toEqual(["life insurance is perfect for this"]));
     onSend = null;
 
@@ -974,7 +974,7 @@ describe("a send that dies mid-reply", () => {
     await tick(env, T0 + MIN);
     let hung = false;
     onSend = () => ((hung = true), new Promise(() => {}));
-    void sendDraft(env, (await drafts(env))[0], T0 + MIN);
+    void deliverDraft(env, (await drafts(env))[0], T0 + MIN);
     await vi.waitFor(() => expect(hung).toBe(true));
     onSend = null;
 

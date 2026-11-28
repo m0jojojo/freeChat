@@ -240,7 +240,7 @@ export async function joinPath(d1: D1Database, subscriberId: string, joinedAt: n
   return pitched ? "asked" : "self";
 }
 
-export async function recordJoin(d1: D1Database, member: Member, match: Match, now: number): Promise<void> {
+export async function storeJoin(d1: D1Database, member: Member, match: Match, now: number): Promise<void> {
   await d1
     .prepare(
       `INSERT OR IGNORE INTO joins (member_id, name, handle, joined_at, location, source, subscriber_id, score, confidence, evidence, created_at, path)
@@ -274,7 +274,7 @@ export async function recordJoin(d1: D1Database, member: Member, match: Match, n
 // Cron: every 10 minutes, match any member who joined since the newest one we've seen. The first run looks back 30
 // days, which backfills the history and doubles as a backtest of the matcher.
 const FIRST_RUN_LOOKBACK_MS = 30 * DAY;
-export async function syncJoins(env: Env & { SKOOL_AUTH_TOKEN?: string }, now: number, fetchMembers: (token: string, page: number) => Promise<Member[]> = fetchNewestMembers): Promise<number> {
+export async function pullJoins(env: Env & { SKOOL_AUTH_TOKEN?: string }, now: number, fetchMembers: (token: string, page: number) => Promise<Member[]> = fetchNewestMembers): Promise<number> {
   // Joins matched before `path` existed get it once.
   const { results: unclassified } = await env.DB.prepare(`SELECT member_id, subscriber_id, joined_at FROM joins WHERE subscriber_id IS NOT NULL AND path IS NULL LIMIT 50`).all<{
     member_id: string;
@@ -301,7 +301,7 @@ export async function syncJoins(env: Env & { SKOOL_AUTH_TOKEN?: string }, now: n
   const { results: done } = await env.DB.prepare(`SELECT member_id FROM joins WHERE joined_at > ?1`).bind(since).all<{ member_id: string }>();
   const skip = new Set(done.map((d) => d.member_id));
   const fresh = fetched.filter((m) => !skip.has(m.member_id)).sort((a, b) => a.joined_at - b.joined_at);
-  for (const m of fresh) await recordJoin(env.DB, m, decideMatch(await candidates(env.DB, m)), now);
+  for (const m of fresh) await storeJoin(env.DB, m, decideMatch(await candidates(env.DB, m)), now);
   if (fetched.length) await db.setSetting(env.DB, "joins_watermark", String(Math.max(...fetched.map((m) => m.joined_at))));
   return fresh.length;
 }

@@ -21,7 +21,7 @@ export async function saveProfile(d1: D1Database, leadId: string, p: { username:
     .run();
 }
 
-export async function refreshProfiles(env: Env, now: number): Promise<void> {
+export async function updateProfiles(env: Env, now: number): Promise<void> {
   const token = await db.getSetting(env.DB, "ig_token");
   if (!token) return;
   const { results } = await env.DB.prepare(

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
-import { checkHealth, cronStep, recentProblems, webhookSeen } from "../src/health";
+import { runHealthCheck, cronStep, latestProblems, webhookSeen } from "../src/health";
 import type { Env } from "../src/setter";
 
 const MIN = 60_000;
@@ -24,14 +24,14 @@ describe("phone alerts", () => {
   it("a quiet webhook alerts once an hour, not every minute", async () => {
     const e = env();
     await webhookSeen(e.DB, T);
-    await checkHealth(e, T + 30 * MIN);
+    await runHealthCheck(e, T + 30 * MIN);
     expect(pushes).toHaveLength(0);
-    await checkHealth(e, T + 61 * MIN);
-    await checkHealth(e, T + 62 * MIN);
+    await runHealthCheck(e, T + 61 * MIN);
+    await runHealthCheck(e, T + 62 * MIN);
     expect(pushes).toHaveLength(1);
     expect(pushes[0].url).toBe("https://ntfy.sh/secret-topic");
     expect(pushes[0].title).toContain("webhook is quiet");
-    await checkHealth(e, T + 122 * MIN); // an hour later, still quiet: again
+    await runHealthCheck(e, T + 122 * MIN); // an hour later, still quiet: again
     expect(pushes).toHaveLength(2);
   });
 
@@ -41,7 +41,7 @@ describe("phone alerts", () => {
       await e.DB.prepare(`INSERT INTO comments (comment_id, subscriber_id, text, status, error, created_at) VALUES (?1, 'x', 'AGENT', 'failed', 'instagram 400: boom', ?2)`).bind(`f${i}`, T - MIN).run();
     for (let i = 0; i < 51; i++)
       await e.DB.prepare(`INSERT INTO comments (comment_id, subscriber_id, text, status, created_at) VALUES (?1, 'x', 'AGENT', 'queued', ?2)`).bind(`q${i}`, T - 5 * MIN).run();
-    await checkHealth(e, T);
+    await runHealthCheck(e, T);
     expect(pushes.map((p) => p.title)).toEqual(["freeChat: 3 sends failed in 15 min", "freeChat: 51 comment DMs waiting"]);
     expect(pushes[0].body).toContain("boom");
   });
@@ -62,7 +62,7 @@ describe("phone alerts", () => {
   it("without a topic nothing is sent", async () => {
     const e = env("");
     await webhookSeen(e.DB, T);
-    await checkHealth(e, T + 2 * 60 * MIN);
+    await runHealthCheck(e, T + 2 * 60 * MIN);
     expect(pushes).toHaveLength(0);
     expect(await db.getSetting(e.DB, "alert_at:webhook")).toBeNull();
   });
@@ -96,7 +96,7 @@ describe("Home's delivery problems", () => {
     await send("dm-only", "failed", "Error: instagram 400: boom", 7); // a DM-keyword flow, no comment at all
     await comment("c5", "budget", "queued", null); // waiting on the hourly cap, not a failure
 
-    const problems = await recentProblems(e.DB, T - 24 * 60 * MIN);
+    const problems = await latestProblems(e.DB, T - 24 * 60 * MIN);
     const by = Object.fromEntries(problems.map((p) => [p.kind, p]));
     expect(Object.keys(by).sort()).toEqual(["comment DM", "comment DM waiting to retry", "flow message"]);
     expect(by["comment DM waiting to retry"].n).toBe(1);

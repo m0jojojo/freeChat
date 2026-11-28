@@ -38,7 +38,7 @@ const tile = (html: string, label: string) => {
   const m = html.match(new RegExp(`<div class="lbl">${label}</div><b>([^<]*)</b><small[^>]*>(.*?)</small>`, "s"));
   return m ? [m[1], m[2].replace(/<svg.*?<\/svg>/s, "")] : null;
 };
-const inbound = (env: Env, id: string, text: string, at: number) => db.recordInbound(env.DB, { subscriber_id: id, username: `user${id}`, first_name: null, text, mid: `m${id}-${at}` }, at);
+const inbound = (env: Env, id: string, text: string, at: number) => db.storeInbound(env.DB, { subscriber_id: id, username: `user${id}`, first_name: null, text, mid: `m${id}-${at}` }, at);
 
 // Automation 5 (a comment keyword) DMs four people this week, one last week. This week: two opened, two tapped (one of
 // them a link), one replied; a tap isn't a reply. Last week's person did nothing.
@@ -190,9 +190,9 @@ describe("the shell and its other pages", () => {
   it("contacts: newest activity first, searchable, filtered by tag, test threads only for the reviewer", async () => {
     const env = makeEnv();
     const now = Date.now();
-    await db.recordInbound(env.DB, { subscriber_id: "1", username: "alpha", first_name: "Alpha One", text: "hi", mid: "a" }, now - 3 * HOUR);
-    await db.recordInbound(env.DB, { subscriber_id: "2", username: "beta_two", first_name: null, text: "yo", mid: "b" }, now - HOUR);
-    await db.recordInbound(env.DB, { subscriber_id: "3", username: "gamma", first_name: null, text: "SETTERTEST", mid: "c" }, now - 2 * HOUR);
+    await db.storeInbound(env.DB, { subscriber_id: "1", username: "alpha", first_name: "Alpha One", text: "hi", mid: "a" }, now - 3 * HOUR);
+    await db.storeInbound(env.DB, { subscriber_id: "2", username: "beta_two", first_name: null, text: "yo", mid: "b" }, now - HOUR);
+    await db.storeInbound(env.DB, { subscriber_id: "3", username: "gamma", first_name: null, text: "SETTERTEST", mid: "c" }, now - 2 * HOUR);
     await env.DB.prepare(`INSERT INTO lead_tags (subscriber_id, tag, created_at) VALUES ('1', 'buyer', 1), ('1', 'hot', 1), ('3', 'buyer', 1)`).run();
     await env.DB.prepare(`INSERT INTO leads (subscriber_id, members, created_at) VALUES ('g:9', '[]', 1)`).run(); // a group chat isn't a contact
     const names = (html: string) => [...html.matchAll(/<a class="ct-row" href="\/admin\/inbox\/(\w+)"/g)].map((m) => m[1]);

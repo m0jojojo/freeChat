@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
-import { runBroadcasts, type Broadcast } from "../src/broadcast";
+import { processBroadcasts, type Broadcast } from "../src/broadcast";
 import * as db from "../src/db";
 import { useMetaState } from "../src/meta";
 import type { Env } from "../src/setter";
@@ -33,7 +33,7 @@ function makeEnv(): Env {
 let calls: { url: string; body: any }[] = [];
 let refuse: ((to: string) => string | null) | null = null;
 beforeEach(() => {
-  // runBroadcasts hands Date.now() to each send, so the clock has to be NOW (it failed once real time passed NOW + 1h).
+  // processBroadcasts hands Date.now() to each send, so the clock has to be NOW (it failed once real time passed NOW + 1h).
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   calls = [];
@@ -102,10 +102,10 @@ describe("broadcasts", () => {
     await lead(env, "stranger"); // never ran the reel's automation
     await set(env, id, { from: [source], skip: ["member"], per_min: 2 });
 
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect(dms()).toEqual(["late", "mid"]);
-    await runBroadcasts(env, NOW + MIN);
-    await runBroadcasts(env, NOW + 2 * MIN);
+    await processBroadcasts(env, NOW + MIN);
+    await processBroadcasts(env, NOW + 2 * MIN);
     expect(dms()).toEqual(["late", "mid", "fresh"]);
     expect((await get(env, id)).left).toBe(0);
   });
@@ -115,7 +115,7 @@ describe("broadcasts", () => {
     await lead(env, "a", { ran: source });
     await lead(env, "b", { ran: source });
     await set(env, id, { from: [source], status: "paused" });
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect(dms()).toEqual([]);
     expect((await get(env, id)).left).toBe(2);
   });
@@ -125,9 +125,9 @@ describe("broadcasts", () => {
     await lead(env, "yes", { tag: "black friday" });
     await lead(env, "no");
     await set(env, id, { tag: "Black Friday", start_at: NOW + HOUR });
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect(dms()).toEqual([]);
-    await runBroadcasts(env, NOW + HOUR);
+    await processBroadcasts(env, NOW + HOUR);
     expect(dms()).toEqual(["yes"]);
   });
 
@@ -138,7 +138,7 @@ describe("broadcasts", () => {
     await lead(env, "story", { ran: other });
     await lead(env, "organic"); // DM'd on their own: collabs, friends, hand-answered threads
     await set(env, id, { from: "any", not_from: [source] });
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect(dms()).toEqual(["story"]);
   });
 
@@ -146,8 +146,8 @@ describe("broadcasts", () => {
     const { env, source, id } = await setup();
     for (const x of ["a", "b", "c"]) await lead(env, x, { ran: source });
     await set(env, id, { from: [source], cap: 2 });
-    await runBroadcasts(env, NOW);
-    await runBroadcasts(env, NOW + MIN);
+    await processBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW + MIN);
     expect(dms()).toEqual(["a", "b"]);
     const b = await get(env, id);
     expect(b.status).toBe("paused");
@@ -160,12 +160,12 @@ describe("broadcasts", () => {
     for (const x of ["a", "b", "c", "d"]) await lead(env, x, { ran: source, wrote: 10 * HOUR });
     refuse = (to) => (to === "b" ? "Application request limit reached" : null);
     await set(env, id, { from: [source] });
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect(dms()).toEqual(["a", "b"]);
     const b = await get(env, id);
     expect(b.status).toBe("paused");
     expect(b.note).toMatch(/request limit reached/);
-    await runBroadcasts(env, NOW + MIN);
+    await processBroadcasts(env, NOW + MIN);
     expect(dms()).toEqual(["a", "b"]);
   });
 
@@ -178,7 +178,7 @@ describe("broadcasts", () => {
       void env.DB.prepare(`UPDATE settings SET value = json_set(value, '$.status', 'paused') WHERE key = ?1`).bind(`broadcast:${id}`).run();
       return null;
     };
-    await runBroadcasts(env, NOW);
+    await processBroadcasts(env, NOW);
     expect((await get(env, id)).status).toBe("paused");
   });
 });

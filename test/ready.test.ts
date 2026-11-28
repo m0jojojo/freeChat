@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
 import worker from "../src/index";
-import { aiBlocker } from "../src/ready";
+import { assistantGate } from "../src/ready";
 import { getConfig } from "../src/settings";
 import { draftFor, type Env } from "../src/setter";
 
@@ -30,15 +30,15 @@ const makeEnv = (over: Partial<Env> = {}): Env =>
 
 describe("the AI needs a script and a key before it can run", () => {
   it("a script with blanks left, or no API key, blocks it; both in place don't", () => {
-    expect(aiBlocker({ ANTHROPIC_API_KEY: "k" }, "You are <<FILL: your full name>>")).toContain("script");
-    expect(aiBlocker({}, "You are Sam")).toContain("API key");
-    expect(aiBlocker({ ANTHROPIC_API_KEY: "" }, "You are Sam")).toContain("API key");
-    expect(aiBlocker({ ANTHROPIC_API_KEY: "k" }, "You are Sam")).toBeNull();
+    expect(assistantGate({ ANTHROPIC_API_KEY: "k" }, "You are <<FILL: your full name>>")).toContain("script");
+    expect(assistantGate({}, "You are Sam")).toContain("API key");
+    expect(assistantGate({ ANTHROPIC_API_KEY: "" }, "You are Sam")).toContain("API key");
+    expect(assistantGate({ ANTHROPIC_API_KEY: "k" }, "You are Sam")).toBeNull();
   });
 
   it("without a key the switch stays off and says why, a thread can't be switched on, and nothing is drafted", async () => {
     const env = makeEnv({ ANTHROPIC_API_KEY: "" });
-    await db.recordInbound(env.DB, { subscriber_id: "1", username: "realguy", first_name: "Real", text: "hey", mid: "m1" }, Date.now());
+    await db.storeInbound(env.DB, { subscriber_id: "1", username: "realguy", first_name: "Real", text: "hey", mid: "m1" }, Date.now());
 
     const page = await (await worker.fetch(new Request("https://x/admin/ai", { headers: auth }), env, ctx)).text();
     expect(page).toContain("AI replies off");

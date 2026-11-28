@@ -3,7 +3,7 @@ import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
 import type { Env } from "../src/setter";
 import { draftFor } from "../src/setter";
-import { groupId, syncRecent } from "../src/sync";
+import { groupId, pullRecent } from "../src/sync";
 
 const ME = "17840000000000001";
 const LEAD = "990011";
@@ -75,7 +75,7 @@ const newMid = (k = KEY) => b64("new_ig_dm_") + b64("itd\x05IGMessageID:" + k);
 describe("missed-DM sync", () => {
   it("appends only the missing tail of a thread, in order, without duplicating what the webhook already saved", async () => {
     const env = await connected();
-    await db.recordInbound(env.DB, { subscriber_id: LEAD, username: "lead.handle", first_name: null, text: "hey", mid: "m1" }, T0);
+    await db.storeInbound(env.DB, { subscriber_id: LEAD, username: "lead.handle", first_name: null, text: "hey", mid: "m1" }, T0);
     threads = [
       {
         updated: T0 + 3 * MIN,
@@ -88,7 +88,7 @@ describe("missed-DM sync", () => {
         ],
       },
     ];
-    expect(await syncRecent(env, T0 + 4 * MIN)).toBe(2);
+    expect(await pullRecent(env, T0 + 4 * MIN)).toBe(2);
     expect(await thread(env)).toEqual([
       ["lead", "hey"],
       ["bot", "yo whats good"],
@@ -97,17 +97,17 @@ describe("missed-DM sync", () => {
     const lead = (await db.getLead(env.DB, LEAD))!;
     expect(lead.last_inbound_at).toBe(T0 + 3 * MIN); // their missed message reopens the 24h window
     expect(lead.status).toBe("active"); // our missed reply is recorded but never pauses the AI
-    expect(await syncRecent(env, T0 + 5 * MIN)).toBe(0); // nothing twice
+    expect(await pullRecent(env, T0 + 5 * MIN)).toBe(0); // nothing twice
   });
 
   it("after a switch of login, a bubble the listing returns under its new id isn't recorded twice", async () => {
     const env = await connected();
-    await db.recordInbound(env.DB, { subscriber_id: LEAD, username: "lead.handle", first_name: null, text: "hey", mid: "m1" }, T0);
+    await db.storeInbound(env.DB, { subscriber_id: LEAD, username: "lead.handle", first_name: null, text: "hey", mid: "m1" }, T0);
     // Our bubble is stored with the draft's start time; it really went out 15 s later, which is what the listing says.
     await env.DB.prepare(`INSERT INTO messages (subscriber_id, role, text, created_at, mid) VALUES (?1, 'bot', 'yo whats good', ?2, ?3)`).bind(LEAD, T0 + MIN, oldMid()).run();
     await db.fillMessageKeys(env.DB);
     threads = [{ updated: T0 + MIN + 15_000, lead: LEAD, msgs: [{ id: newMid(), at: T0 + MIN + 15_000, from: ME, text: "yo whats good" }] }];
-    expect(await syncRecent(env, T0 + 2 * MIN)).toBe(0);
+    expect(await pullRecent(env, T0 + 2 * MIN)).toBe(0);
     expect(await thread(env)).toEqual([
       ["lead", "hey"],
       ["bot", "yo whats good"],
@@ -117,20 +117,20 @@ describe("missed-DM sync", () => {
   it("brings in a brand-new lead the webhook never saw, with their profile", async () => {
     const env = await connected();
     threads = [{ updated: T0, lead: "777", msgs: [{ id: "n1", at: T0, from: "777", text: "AI" }] }];
-    await syncRecent(env, T0 + MIN);
+    await pullRecent(env, T0 + MIN);
     expect((await db.getLead(env.DB, "777"))?.username).toBe("lead.handle");
     expect((await db.history(env.DB, "777")).map((m) => m.text)).toEqual(["AI"]);
   });
 
   it("caches the account id from /me and stops at threads older than the last sync", async () => {
     const env = await connected();
-    await syncRecent(env, T0); // first run just sets the watermark
+    await pullRecent(env, T0); // first run just sets the watermark
     expect(await db.getSetting(env.DB, "ig_account_id")).toBe(ME);
     threads = [
       { updated: T0 + 10 * MIN, lead: "1", msgs: [{ id: "a", at: T0 + 10 * MIN, from: "1", text: "new" }] },
       { updated: T0 - 60 * MIN, lead: "2", msgs: [{ id: "b", at: T0 - 60 * MIN, from: "2", text: "old" }] },
     ];
-    await syncRecent(env, T0 + 11 * MIN);
+    await pullRecent(env, T0 + 11 * MIN);
     expect(await db.getLead(env.DB, "1")).not.toBeNull();
     expect(await db.getLead(env.DB, "2")).toBeNull();
     expect(calls.filter((u) => u.includes("/me?fields=user_id"))).toHaveLength(1);
@@ -138,13 +138,13 @@ describe("missed-DM sync", () => {
 
   it("files a group chat as its own conversation, with who wrote each message, and never as a member's DMs", async () => {
     const env = await connected();
-    await syncRecent(env, T0); // watermark
+    await pullRecent(env, T0); // watermark
     const THREAD = "340282366841710301281153808080165647092";
     const conv = `aWdfZAG06${btoa(THREAD)}`;
     expect(groupId(conv)).toBe(`g:${THREAD}`);
     // Before the split, a group message had been filed under its first member.
-    await db.recordInbound(env.DB, { subscriber_id: "11", username: "ellis", first_name: null, text: "dinner tmrw?", mid: "g1" }, T0 + MIN);
-    await db.recordInbound(env.DB, { subscriber_id: "11", username: "ellis", first_name: null, text: "our own dm", mid: "d0" }, T0);
+    await db.storeInbound(env.DB, { subscriber_id: "11", username: "ellis", first_name: null, text: "dinner tmrw?", mid: "g1" }, T0 + MIN);
+    await db.storeInbound(env.DB, { subscriber_id: "11", username: "ellis", first_name: null, text: "our own dm", mid: "d0" }, T0);
     threads = [
       {
         updated: T0 + 5 * MIN,
@@ -161,7 +161,7 @@ describe("missed-DM sync", () => {
         ],
       },
     ];
-    expect(await syncRecent(env, T0 + 6 * MIN)).toBe(2);
+    expect(await pullRecent(env, T0 + 6 * MIN)).toBe(2);
     const g = `g:${THREAD}`;
     expect((await db.history(env.DB, g)).map((m) => [m.role, m.sender ?? null, m.text])).toEqual([
       ["lead", "22", "dinner tmrw?"], // moved out of Ellis's DMs, credited to Marlon
@@ -178,6 +178,6 @@ describe("missed-DM sync", () => {
     expect((await db.history(env.DB, "11")).map((m) => m.text)).toEqual(["our own dm"]);
     expect((await db.getLead(env.DB, "11"))!.last_at).toBe(T0); // the 1:1 preview no longer shows the group's message
     expect(await draftFor(env, group, T0 + 6 * MIN)).toBeNull();
-    expect(await syncRecent(env, T0 + 7 * MIN)).toBe(0); // nothing twice
+    expect(await pullRecent(env, T0 + 7 * MIN)).toBe(0); // nothing twice
   });
 });

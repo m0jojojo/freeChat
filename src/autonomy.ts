@@ -63,8 +63,8 @@ async function sentByUs(d1: D1Database, subscriberId: string, text: string, at: 
 
 // An echo is a message sent from the account. Ours (already recorded, or in the outbox) changes nothing. Anything
 // else stops a scheduled nudge, and if the owner typed it themselves the AI steps back from that thread.
-export async function handleEcho(d1: D1Database, ev: MetaEvent): Promise<void> {
-  if (!(await db.recordEcho(d1, ev.lead_id, ev.text, ev.mid, ev.at))) return;
+export async function onEcho(d1: D1Database, ev: MetaEvent): Promise<void> {
+  if (!(await db.storeEcho(d1, ev.lead_id, ev.text, ev.mid, ev.at))) return;
   if (await claimOutgoing(d1, ev.lead_id, ev.text, ev.at)) return;
   // Belt and braces: a bubble of a draft we sent in the last few minutes is ours even when its outbox row is gone
   // (an echo racing the send's cleanup paused a live thread on 2026-10-28).
@@ -113,7 +113,7 @@ export async function resumeManualPauses(d1: D1Database, now: number): Promise<v
 }
 
 // After we send a reply or nudge: book the next nudge, or none once two went out or the window is too far gone.
-export async function scheduleFollowUp(d1: D1Database, lead: db.Lead, draft: db.Draft, now: number): Promise<void> {
+export async function queueFollowUp(d1: D1Database, lead: db.Lead, draft: db.Draft, now: number): Promise<void> {
   const row = await d1
     .prepare(`SELECT COUNT(*) AS n FROM drafts WHERE subscriber_id = ?1 AND action = 'follow_up' AND status = 'sent' AND after_message_id = ?2`)
     .bind(lead.subscriber_id, draft.after_message_id)
@@ -125,7 +125,7 @@ export async function scheduleFollowUp(d1: D1Database, lead: db.Lead, draft: db.
 }
 
 // Active leads whose nudge is due: we spoke last, nothing waiting in the queue, still well inside the window.
-export async function leadsNeedingFollowUp(d1: D1Database, now: number, onlyAiOn = false): Promise<db.Lead[]> {
+export async function leadsAwaitingFollowUp(d1: D1Database, now: number, onlyAiOn = false): Promise<db.Lead[]> {
   const { results } = await d1
     .prepare(
       `SELECT l.* FROM leads l

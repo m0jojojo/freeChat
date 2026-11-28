@@ -8,7 +8,7 @@ import { funnel, windowLeft } from "../src/dashboard";
 import * as db from "../src/db";
 import worker from "../src/index";
 import { BASE_URL } from "../src/links";
-import { getConfig, withSettings } from "../src/settings";
+import { getConfig, mergeSettings } from "../src/settings";
 import { tick, type Env } from "../src/setter";
 import { meter } from "../src/usage";
 
@@ -64,8 +64,8 @@ afterEach(() => vi.unstubAllGlobals());
 
 // Two threads: a real lead (1) and a SETTERTEST thread (2), both just now.
 async function seed(env: Env, now = Date.now()) {
-  await db.recordInbound(env.DB, lead("1", "realguy", "hey how do i start"), now - 5 * MIN);
-  await db.recordInbound(env.DB, lead("2", "reviewer", "SETTERTEST hi"), now - 4 * MIN);
+  await db.storeInbound(env.DB, lead("1", "realguy", "hey how do i start"), now - 5 * MIN);
+  await db.storeInbound(env.DB, lead("2", "reviewer", "SETTERTEST hi"), now - 4 * MIN);
 }
 
 describe("settings", () => {
@@ -73,7 +73,7 @@ describe("settings", () => {
     const env = makeEnv();
     vi.mocked(decide).mockResolvedValue({ action: "reply", bubbles: ["yo"], stage: "lead", note: "" });
     const t = Date.now();
-    await db.recordInbound(env.DB, lead("F1", "remy_vale", "yo bro"), t - 2 * MIN);
+    await db.storeInbound(env.DB, lead("F1", "remy_vale", "yo bro"), t - 2 * MIN);
     await worker.fetch(post("pw", "/admin/settings/friends", { add: "@Remy_Vale" }), env, ctx);
     await worker.fetch(post("pw", "/admin/settings/friends", { add: "https://www.instagram.com/theo.pal/" }), env, ctx);
     const html = await (await worker.fetch(as("pw", "/admin/ai"), env, ctx)).text();
@@ -81,7 +81,7 @@ describe("settings", () => {
     expect(html).toContain("@theo.pal</div><div class=\"d\">Hasn't DMed you yet");
     await tick(env, t);
     expect(decide).not.toHaveBeenCalled();
-    await db.recordInbound(env.DB, lead("F2", "theo.pal", "yo"), t - 2 * MIN); // Theo's first DM: still a friend
+    await db.storeInbound(env.DB, lead("F2", "theo.pal", "yo"), t - 2 * MIN); // Theo's first DM: still a friend
     await tick(env, t + 1000);
     expect(decide).not.toHaveBeenCalled();
     await worker.fetch(post("pw", "/admin/settings/friends", { remove_lead: "F1" }), env, ctx);
@@ -119,7 +119,7 @@ describe("settings", () => {
     const html = await (await worker.fetch(as("pw", "/admin/settings?saved=1"), env, ctx)).text();
     expect(html).toContain('value="https://www.skool.com/your-community"');
     // The AI's own settings (and its switch) are on the AI page.
-    const ai = await (await worker.fetch(as("pw", "/admin/ai"), await withSettings(env), ctx)).text();
+    const ai = await (await worker.fetch(as("pw", "/admin/ai"), await mergeSettings(env), ctx)).text();
     expect(ai).toContain("AI replies on");
     expect(ai).toContain('name="pause_on_manual_reply" value="true">');
     expect(html).not.toContain("pause_on_manual_reply");
@@ -145,7 +145,7 @@ describe("settings", () => {
     const env = makeEnv(); // AUTOPILOT var is "false"
     await worker.fetch(post("pw", "/admin/settings", { autopilot: "true", reply_delay_min_s: "0", reply_delay_max_s: "0", skool_link: LINK }), env, ctx);
     const now = Date.now();
-    await db.recordInbound(env.DB, lead("1", "realguy", "hey"), now - 2 * MIN);
+    await db.storeInbound(env.DB, lead("1", "realguy", "hey"), now - 2 * MIN);
     const run = async () => {
       let p: Promise<unknown> = Promise.resolve();
       await worker.scheduled({} as ScheduledController, env, { waitUntil: (x: Promise<unknown>) => (p = x) } as unknown as ExecutionContext);
@@ -164,7 +164,7 @@ describe("link tracking", () => {
     const env = makeEnv({ AUTOPILOT: "true" });
     linkDraft();
     const now = Date.now();
-    await db.recordInbound(env.DB, lead("1", "realguy", "send it"), now);
+    await db.storeInbound(env.DB, lead("1", "realguy", "send it"), now);
     await tick(env, now + MIN);
     await tick(env, now + 10 * MIN);
     expect(sent[0].texts.slice(0, 2)).toEqual(["here u go", LINK]); // then autopilot's one-time AI disclosure
@@ -175,14 +175,14 @@ describe("link tracking", () => {
     await db.setSetting(env.DB, "track_links", "true");
     linkDraft();
     const now = Date.now();
-    await db.recordInbound(env.DB, lead("1", "realguy", "send it"), now);
+    await db.storeInbound(env.DB, lead("1", "realguy", "send it"), now);
     await tick(env, now + MIN);
     await tick(env, now + 10 * MIN);
     const url = sent[0].texts[1];
     expect(url).toMatch(new RegExp(`^${BASE_URL}/l/[A-Za-z0-9]{8}$`));
 
     // Same lead, same link: same code.
-    await db.recordInbound(env.DB, lead("1", "realguy", "again pls"), now + 11 * MIN);
+    await db.storeInbound(env.DB, lead("1", "realguy", "again pls"), now + 11 * MIN);
     await tick(env, now + 12 * MIN);
     await tick(env, now + 20 * MIN);
     expect(sent[1].texts[1]).toBe(url);
@@ -211,11 +211,11 @@ describe("inbox", () => {
   it("live updates: the stamp moves when a message lands or the AI starts writing, and the thread shows its typing dots", async () => {
     const env = makeEnv();
     const t = Date.now();
-    await db.recordInbound(env.DB, lead("501", "sam", "hey"), t);
+    await db.storeInbound(env.DB, lead("501", "sam", "hey"), t);
     const stamp = async () => ((await (await worker.fetch(as("pw", "/admin/live?lead=501"), env, ctx)).json()) as { v: string }).v;
     const a = await stamp();
     expect(await stamp()).toBe(a);
-    await db.recordInbound(env.DB, lead("501", "sam", "u there?"), t + 1000);
+    await db.storeInbound(env.DB, lead("501", "sam", "u there?"), t + 1000);
     const b = await stamp();
     expect(b).not.toBe(a);
     await env.DB.prepare(`UPDATE leads SET drafting_until = ?2 WHERE subscriber_id = ?1`).bind("501", t + 90_000).run();
@@ -228,7 +228,7 @@ describe("inbox", () => {
   it("a group chat shows who wrote what, lists its members, and can't be answered from here", async () => {
     const env = makeEnv();
     const t = Date.now() - 10 * MIN;
-    await db.recordInbound(env.DB, lead("22", "marlon", "our own dm"), t - HOUR);
+    await db.storeInbound(env.DB, lead("22", "marlon", "our own dm"), t - HOUR);
     const g = "g:340282366841710301281153808080165647092";
     await env.DB.prepare(`INSERT INTO leads (subscriber_id, members, created_at) VALUES (?1, ?2, ?3)`)
       .bind(g, JSON.stringify([{ id: "11", username: "ellis" }, { id: "22", username: "marlon" }]), t)
@@ -285,7 +285,7 @@ describe("inbox", () => {
   it("manual reply sends inside the 24h window, supersedes the draft, and doesn't count as AI", async () => {
     const env = makeEnv();
     const now = Date.now();
-    await db.recordInbound(env.DB, lead("1", "realguy", "hey"), now - 2 * MIN);
+    await db.storeInbound(env.DB, lead("1", "realguy", "hey"), now - 2 * MIN);
     await tick(env, now); // AI draft waiting out its few-second send delay
     const thread = await (await worker.fetch(as("pw", "/admin/inbox/1"), env, ctx)).text();
     expect(thread).toMatch(/23h 5\dm left in the reply window/);
@@ -307,7 +307,7 @@ describe("inbox", () => {
   it("refuses manual replies outside the 24h window", async () => {
     const env = makeEnv();
     const now = Date.now();
-    await db.recordInbound(env.DB, lead("1", "realguy", "hey"), now - 25 * HOUR);
+    await db.storeInbound(env.DB, lead("1", "realguy", "hey"), now - 25 * HOUR);
     const thread = await (await worker.fetch(as("pw", "/admin/inbox/1"), env, ctx)).text();
     expect(thread).toContain("Reply window closed");
     expect(thread).toContain("disabled");
@@ -320,7 +320,7 @@ describe("inbox", () => {
   it("a failed send shows the error and is marked rejected", async () => {
     const env = makeEnv();
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "error", code: 3011, message: "24h" }, { status: 400 })));
-    await db.recordInbound(env.DB, lead("1", "realguy", "hey"), Date.now());
+    await db.storeInbound(env.DB, lead("1", "realguy", "hey"), Date.now());
     const res = await worker.fetch(post("pw", "/admin/inbox/1/reply", { bubbles: "yo" }), env, ctx);
     expect(decodeURIComponent(res.headers.get("Location") ?? "")).toContain("3011");
     expect((await db.getDraft(env.DB, 1))?.status).toBe("rejected");
@@ -382,7 +382,7 @@ describe("dashboard", () => {
     const env = makeEnv();
     const now = Date.now();
     await seed(env, now);
-    await db.recordInbound(env.DB, lead("3", "oldtimer", "hi"), now - 10 * 24 * HOUR);
+    await db.storeInbound(env.DB, lead("3", "oldtimer", "hi"), now - 10 * 24 * HOUR);
     const tiles = async (pw: string, range: string) => {
       const html = await (await worker.fetch(as(pw, `/admin/ai?range=${range}`), env, ctx)).text();
       const home = await (await worker.fetch(as(pw, `/admin/dashboard?range=${range}`), env, ctx)).text();
@@ -404,7 +404,7 @@ describe("dashboard", () => {
         `INSERT INTO joins (member_id, name, joined_at, subscriber_id, confidence, path, created_at) VALUES (?1, 'x', ?2, ?3, 'confirmed', 'asked', ?2)`,
       ).bind(id, at, lead).run();
     await join("old", "1", now - 15 * 24 * HOUR);
-    await db.recordInbound(env.DB, lead("4", "newmember", "im in"), now - 3 * MIN);
+    await db.storeInbound(env.DB, lead("4", "newmember", "im in"), now - 3 * MIN);
     await join("new", "4", now - 2 * 24 * HOUR);
     await env.DB.prepare(`UPDATE leads SET move = 'joined' WHERE subscriber_id IN ('1', '4')`).run();
     const moves = async (range: string) => {
@@ -457,22 +457,22 @@ describe("dashboard", () => {
 describe("inbox at scale + master switch", () => {
   it("the AI page's switch flips the AI for everyone, admin only, and the badges follow it", async () => {
     const env = { ...makeEnv(), AUTOPILOT: "false" };
-    await db.recordInbound(env.DB, lead("1", "realguy", "hey"), Date.now());
+    await db.storeInbound(env.DB, lead("1", "realguy", "hey"), Date.now());
     const off = await (await worker.fetch(as("pw", "/admin/inbox"), env, ctx)).text();
     expect(await (await worker.fetch(as("pw", "/admin/ai"), env, ctx)).text()).toContain("AI replies off");
     expect(off).toContain(">AI off<");
     expect((await worker.fetch(post("rv", "/admin/ai", {}), env, ctx)).status).toBe(403);
     expect((await worker.fetch(post("pw", "/admin/ai", {}), env, ctx)).status).toBe(303);
     expect((await getConfig(env)).autopilot).toBe(true);
-    const on = await (await worker.fetch(as("pw", "/admin/inbox"), await withSettings(env), ctx)).text();
-    expect(await (await worker.fetch(as("pw", "/admin/ai"), await withSettings(env), ctx)).text()).toContain("AI replies on");
+    const on = await (await worker.fetch(as("pw", "/admin/inbox"), await mergeSettings(env), ctx)).text();
+    expect(await (await worker.fetch(as("pw", "/admin/ai"), await mergeSettings(env), ctx)).text()).toContain("AI replies on");
     expect(on).toContain(">AI on<");
   });
 
   it("keeps each thread's latest message on the lead and pages 50 at a time, newest first", async () => {
     const env = makeEnv();
     const t0 = Date.now() - 3 * 60 * MIN;
-    for (let i = 1; i <= 60; i++) await db.recordInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), t0 + i * MIN);
+    for (let i = 1; i <= 60; i++) await db.storeInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), t0 + i * MIN);
     expect((await db.getLead(env.DB, "60"))?.last_at).toBe(t0 + 60 * MIN);
     const first = await (await worker.fetch(as("pw", "/admin/inbox"), env, ctx)).text();
     expect(first).toContain("60 conversations");
@@ -493,7 +493,7 @@ describe("inbox at scale + master switch", () => {
     env.DB = { prepare: (s: string) => (sql.push(s), real.prepare(s)), batch: real.batch } as unknown as D1Database;
     const counted = () => sql.filter((s) => s.startsWith("SELECT COUNT(*) n FROM leads l WHERE")).length;
     const tagged = () => sql.filter((s) => s.startsWith("SELECT DISTINCT t.tag")).length;
-    for (let i = 1; i <= 3; i++) await db.recordInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), Date.now() - i * MIN);
+    for (let i = 1; i <= 3; i++) await db.storeInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), Date.now() - i * MIN);
 
     const full = await (await worker.fetch(as("pw", "/admin/inbox"), env, ctx)).text();
     expect(full).toContain("3 conversations");
@@ -511,7 +511,7 @@ describe("inbox at scale + master switch", () => {
       expect(counted() + tagged()).toBe(0);
     }
 
-    for (let i = 4; i <= 55; i++) await db.recordInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), Date.now() - i * MIN);
+    for (let i = 4; i <= 55; i++) await db.storeInbound(env.DB, lead(String(i), `u${i}`, `msg ${i}`), Date.now() - i * MIN);
     sql.length = 0;
     expect(await (await worker.fetch(as("pw", "/admin/inbox"), env, ctx)).text()).toContain("55 conversations");
     expect(counted()).toBe(1);

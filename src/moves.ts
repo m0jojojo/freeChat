@@ -15,7 +15,7 @@ const QUALIFY = /mind if i ask|implementing ai|started (using|implementing) ai|u
 const PITCH = /open to joining|literally what i help (people|ppl) with|want the link\?|interested in joining|down to join/i;
 
 // Walk the thread in order. Asking only counts once they answer with real words (not a button tap).
-export function furthestMove(thread: { role: string; text: string }[], joinedFromDms = false): Move {
+export function deepestMove(thread: { role: string; text: string }[], joinedFromDms = false): Move {
   let best = 0;
   let asked = 0; // the move a question is waiting on
   for (const m of thread) {
@@ -38,7 +38,7 @@ const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // query (D1 caps bound parameters at 100) and saves each chunk as it goes, so a run cut short keeps what it did.
 // Threads active in the last 5 minutes are always re-read: a bubble stamped earlier than the one before it doesn't move
 // last_at, so a read that landed mid-send would otherwise never see the link.
-export async function refreshMoves(env: Env, now: number, batch = 900): Promise<number> {
+export async function updateMoves(env: Env, now: number, batch = 900): Promise<number> {
   const { results: due } = await env.DB.prepare(
     `SELECT subscriber_id, last_at FROM leads WHERE last_at > ?1 AND members IS NULL AND (move_at IS NULL OR move_at < last_at OR last_at > ?3) ORDER BY last_at DESC LIMIT ?2`,
   )
@@ -63,7 +63,7 @@ export async function refreshMoves(env: Env, now: number, batch = 900): Promise<
       chunk.map((l) =>
         env.DB.prepare(`UPDATE leads SET move = ?2, move_at = ?3 WHERE subscriber_id = ?1`).bind(
           l.subscriber_id,
-          furthestMove(threads.get(l.subscriber_id) ?? [], fromDms.has(l.subscriber_id)),
+          deepestMove(threads.get(l.subscriber_id) ?? [], fromDms.has(l.subscriber_id)),
           l.last_at,
         ),
       ),

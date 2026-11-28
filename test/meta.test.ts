@@ -7,9 +7,9 @@ import { decide } from "../src/brain";
 import * as db from "../src/db";
 import worker from "../src/index";
 import { matches } from "../src/comments";
-import { hmacHex, parseComments, parseSignedRequest, parseWebhook, verifySignature } from "../src/meta";
-import { handleAdminPost } from "../src/admin";
-import { sendDraft, tick, type Env } from "../src/setter";
+import { hmacHex, decodeComments, parseSignedRequest, decodeWebhook, checkSignature } from "../src/meta";
+import { adminPostRoute } from "../src/admin";
+import { deliverDraft, tick, type Env } from "../src/setter";
 
 const ME = "17840000000000001"; // @yourhandle
 const LEAD = "990011";
@@ -79,22 +79,22 @@ afterEach(() => vi.unstubAllGlobals());
 describe("signature", () => {
   it("accepts the right secret only", async () => {
     const sig = `sha256=${await hmacHex("appsecret", "{}")}`;
-    expect(await verifySignature("appsecret", "{}", sig)).toBe(true);
-    expect(await verifySignature("other", "{}", sig)).toBe(false);
-    expect(await verifySignature("appsecret", "{}", null)).toBe(false);
-    expect(await verifySignature("", "{}", sig)).toBe(false);
+    expect(await checkSignature("appsecret", "{}", sig)).toBe(true);
+    expect(await checkSignature("other", "{}", sig)).toBe(false);
+    expect(await checkSignature("appsecret", "{}", null)).toBe(false);
+    expect(await checkSignature("", "{}", sig)).toBe(false);
   });
 });
 
-describe("parseWebhook", () => {
+describe("decodeWebhook", () => {
   it("maps inbound, echo, attachments and story replies; skips deleted and junk", () => {
-    expect(parseWebhook(msg({ mid: "m1", text: "hey" }))).toMatchObject([{ kind: "inbound", lead_id: LEAD, mid: "m1", text: "hey" }]);
-    expect(parseWebhook(msg({ mid: "m2", text: "yo" }, true))).toMatchObject([{ kind: "echo", lead_id: LEAD, text: "yo" }]);
-    expect(parseWebhook(msg({ mid: "m3", attachments: [{ type: "audio" }] }))[0].text).toBe("[voice note]");
-    expect(parseWebhook(msg({ mid: "m4", text: "fire", reply_to: { story: { id: "s" } } }))[0].text).toBe("[replying to your story] fire");
-    expect(parseWebhook(msg({ mid: "m5", is_deleted: true }))).toEqual([]);
-    expect(parseWebhook({ object: "page", entry: [] })).toEqual([]);
-    expect(parseWebhook(null)).toEqual([]);
+    expect(decodeWebhook(msg({ mid: "m1", text: "hey" }))).toMatchObject([{ kind: "inbound", lead_id: LEAD, mid: "m1", text: "hey" }]);
+    expect(decodeWebhook(msg({ mid: "m2", text: "yo" }, true))).toMatchObject([{ kind: "echo", lead_id: LEAD, text: "yo" }]);
+    expect(decodeWebhook(msg({ mid: "m3", attachments: [{ type: "audio" }] }))[0].text).toBe("[voice note]");
+    expect(decodeWebhook(msg({ mid: "m4", text: "fire", reply_to: { story: { id: "s" } } }))[0].text).toBe("[replying to your story] fire");
+    expect(decodeWebhook(msg({ mid: "m5", is_deleted: true }))).toEqual([]);
+    expect(decodeWebhook({ object: "page", entry: [] })).toEqual([]);
+    expect(decodeWebhook(null)).toEqual([]);
   });
 });
 
@@ -127,7 +127,7 @@ describe("meta flow", () => {
     await post(env, msg({ mid: "m1", text: "hey saw ur reel" }));
     await tick(env, t0 + MIN);
     const draft = (await db.getDraft(env.DB, 1))!;
-    await sendDraft(env, draft, t0 + MIN);
+    await deliverDraft(env, draft, t0 + MIN);
     const sends = graphCalls.filter((c) => c.url.endsWith("/me/messages"));
     expect(sends.map((c) => (c.body as { message: { text: string } }).message.text)).toEqual(["yooo", "whats ur biz rn?"]);
     expect((sends[0].body as { recipient: { id: string } }).recipient.id).toBe(LEAD);
@@ -157,7 +157,7 @@ describe("meta flow", () => {
     const t0 = Date.now();
     await post(env, msg({ mid: "m1", text: "hey" }));
     await tick(env, t0 + MIN);
-    await sendDraft(env, (await db.getDraft(env.DB, 1))!, t0 + MIN);
+    await deliverDraft(env, (await db.getDraft(env.DB, 1))!, t0 + MIN);
     const d = await db.getDraft(env.DB, 1);
     expect(d?.status).toBe("failed");
     expect(d?.error).toContain("not connected");
@@ -189,7 +189,7 @@ describe("manychat fallback", () => {
     const lead = (await db.getLead(env.DB, LEAD))!;
     expect(lead).toMatchObject({ mc_id: "5550001", username: "lead.handle", first_name: "Sam Lee" });
     await tick(env, t0 + MIN);
-    await sendDraft(env, (await db.getDraft(env.DB, 1))!, t0 + MIN);
+    await deliverDraft(env, (await db.getDraft(env.DB, 1))!, t0 + MIN);
     const mc = graphCalls.filter((c) => c.url.includes("sendContent"));
     expect(mc).toHaveLength(1);
     expect(mc[0].body).toMatchObject({ subscriber_id: 5550001 });
@@ -236,14 +236,14 @@ const status = async (env: Env, id: string) =>
 
 describe("comment-to-DM", () => {
   it("parses comments and live comments, skipping our own and other fields", () => {
-    expect(parseComments(comment("AI pls"))).toEqual([{ comment_id: "c1", lead_id: LEAD, username: "lead.handle", media_id: "reel1", text: "AI pls" }]);
-    expect(parseComments(comment("thanks!", "c2", ME))).toEqual([]);
+    expect(decodeComments(comment("AI pls"))).toEqual([{ comment_id: "c1", lead_id: LEAD, username: "lead.handle", media_id: "reel1", text: "AI pls" }]);
+    expect(decodeComments(comment("thanks!", "c2", ME))).toEqual([]);
     const live = { object: "instagram", entry: [{ id: ME, changes: [{ field: "live_comments", value: { id: "l1", text: "yo", from: { id: LEAD } } }] }] };
-    expect(parseComments(live)).toHaveLength(1);
-    expect(parseComments(msg({ mid: "m1", text: "hey" }))).toEqual([]);
+    expect(decodeComments(live)).toHaveLength(1);
+    expect(decodeComments(msg({ mid: "m1", text: "hey" }))).toEqual([]);
     // Unified login's payload names the comment comment_id
     const unified = { object: "instagram", entry: [{ id: ME, changes: [{ field: "comments", value: { comment_id: "u1", text: "AI pls", from: { id: LEAD, username: "lead.handle" }, media: { id: "reel1" } } }] }] };
-    expect(parseComments(unified)).toEqual([{ comment_id: "u1", lead_id: LEAD, username: "lead.handle", media_id: "reel1", text: "AI pls" }]);
+    expect(decodeComments(unified)).toEqual([{ comment_id: "u1", lead_id: LEAD, username: "lead.handle", media_id: "reel1", text: "AI pls" }]);
   });
 
   it("matches whole words and phrases, any case", () => {
@@ -338,7 +338,7 @@ describe("reviewer login", () => {
   async function twoThreads(env: Env) {
     const t0 = Date.now();
     await post(env, msg({ mid: "m1", text: "hey whats the community about" })); // a real lead
-    await db.recordInbound(env.DB, { subscriber_id: "555", username: "reviewer", first_name: null, text: "SETTERTEST hi", mid: "r1" }, t0);
+    await db.storeInbound(env.DB, { subscriber_id: "555", username: "reviewer", first_name: null, text: "SETTERTEST hi", mid: "r1" }, t0);
     await tick(env, t0 + MIN);
   }
 

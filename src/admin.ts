@@ -25,7 +25,7 @@ export async function role(req: Request, env: Env): Promise<Role | null> {
   return authorized(req, env.ADMIN_PASSWORD) ? "admin" : authorized(req, env.REVIEW_PASSWORD) ? "review" : null;
 }
 
-export function splitBubbles(text: string): string[] {
+export function chunkBubbles(text: string): string[] {
   return text
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -113,7 +113,7 @@ ${body}
 
 const mediaLabel = (m: Media) => `${(m.caption ?? "").replace(/\s+/g, " ").slice(0, 60) || "(no caption)"} · ${m.timestamp?.slice(0, 10) ?? ""}`;
 
-export async function automationsPage(env: Env, req: Request, who: Role): Promise<Response> {
+export async function flowsListPage(env: Env, req: Request, who: Role): Promise<Response> {
   const token = await db.getSetting(env.DB, "ig_token");
   const media: Media[] = token ? await recentMedia(token).catch(() => []) : [];
   const label = new Map(media.map((m) => [m.id, mediaLabel(m)]));
@@ -131,7 +131,7 @@ export async function automationsPage(env: Env, req: Request, who: Role): Promis
   return page("Automations", await automationsBody(env, req, who, label, Date.now(), `<div class="card"><b>Recent comments</b>${feed || '<p class="note">No comments yet.</p>'}</div>`), who, env);
 }
 
-export async function handleAdminPost(env: Env, req: Request, path: string, who: Role = "admin"): Promise<Response> {
+export async function adminPostRoute(env: Env, req: Request, path: string, who: Role = "admin"): Promise<Response> {
   const back = Response.redirect(new URL(req.headers.get("Referer") ?? "/admin/inbox", req.url).toString(), 303);
   const toAutomations = Response.redirect(new URL("/admin/automations", req.url).toString(), 303);
   const forbidden = new Response("not allowed for the reviewer login", { status: 403 });

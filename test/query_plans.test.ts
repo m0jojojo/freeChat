@@ -4,12 +4,12 @@
 // none of the index choices that read whole tables that day. migrations/read_indexes.sql holds the indexes.
 import { describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
-import { leadsNeedingFollowUp, resumeManualPauses } from "../src/autonomy";
-import { runBroadcasts } from "../src/broadcast";
+import { leadsAwaitingFollowUp, resumeManualPauses } from "../src/autonomy";
+import { processBroadcasts } from "../src/broadcast";
 import * as db from "../src/db";
-import { handleRead } from "../src/flows";
-import { graphStats } from "../src/graph";
-import { learnFromHandoffs } from "../src/learn";
+import { onReadReceipt } from "../src/flows";
+import { flowGraphStats } from "../src/graph";
+import { studyHandoffs } from "../src/learn";
 import worker from "../src/index";
 import type { Env } from "../src/setter";
 
@@ -48,8 +48,8 @@ function env(DB: D1Database): Env {
 describe("hot queries stay on indexes", () => {
   it("setter drafts and the health check's waiting count", async () => {
     const { d1, spy, sql } = recording();
-    await db.leadsNeedingDraft(spy, NOW, 45_000, false);
-    await db.leadsNeedingDraft(spy, NOW, 45_000, true);
+    await db.leadsAwaitingDraft(spy, NOW, 45_000, false);
+    await db.leadsAwaitingDraft(spy, NOW, 45_000, true);
     expect(await problems(d1, sql)).toEqual([]);
   });
 
@@ -57,7 +57,7 @@ describe("hot queries stay on indexes", () => {
     const { d1, spy, sql } = recording();
     await d1.prepare(`INSERT INTO leads (subscriber_id, created_at) VALUES ('1', ?1)`).bind(NOW).run();
     await d1.prepare(`INSERT INTO drafts (subscriber_id, after_message_id, action, bubbles, status, created_at) VALUES ('1', 0, 'handoff', '[]', 'sent', ?1)`).bind(NOW - 60_000).run();
-    await learnFromHandoffs(env(spy), NOW, async () => []);
+    await studyHandoffs(env(spy), NOW, async () => []);
     expect(sql.some((s) => s.includes("SELECT MIN(created_at) AS at FROM drafts"))).toBe(true); // the per-handoff lookups ran
     expect(sql.some((s) => s.includes("d.learned_at IS NULL"))).toBe(true);
     expect(await problems(d1, sql)).toEqual([]);
@@ -65,7 +65,7 @@ describe("hot queries stay on indexes", () => {
 
   it("follow-ups and auto-resume", async () => {
     const { d1, spy, sql } = recording();
-    await leadsNeedingFollowUp(spy, NOW, false);
+    await leadsAwaitingFollowUp(spy, NOW, false);
     await resumeManualPauses(spy, NOW);
     expect(sql.some((s) => s.includes("paused_reason = 'manual_reply' AND paused_at"))).toBe(true);
     expect(await problems(d1, sql)).toEqual([]);
@@ -73,7 +73,7 @@ describe("hot queries stay on indexes", () => {
 
   it("an echo claiming our own unmatched bubble", async () => {
     const { d1, spy, sql } = recording();
-    await db.recordEcho(spy, "1", "hey", "mid-1", NOW);
+    await db.storeEcho(spy, "1", "hey", "mid-1", NOW);
     expect(await problems(d1, sql)).toEqual([]);
   });
 
@@ -83,7 +83,7 @@ describe("hot queries stay on indexes", () => {
     await db.setSetting(d1, "broadcast:50", JSON.stringify({ ...b, from: [43, 44], skip: ["member"] }));
     await db.setSetting(d1, "broadcast:52", JSON.stringify({ ...b, from: "any", not_from: [43, 50] }));
     await db.setSetting(d1, "broadcast:51", JSON.stringify({ ...b, tag: "black friday" }));
-    await runBroadcasts(env(spy), NOW);
+    await processBroadcasts(env(spy), NOW);
     expect(sql.filter((s) => s.includes("FROM leads l")).length).toBe(3);
     expect(await problems(d1, sql)).toEqual([]);
   });
@@ -107,8 +107,8 @@ describe("hot queries stay on indexes", () => {
   // (status, created_at) index for the health checks once took them over; the partial ones can't.
   it("read receipts and card stats stay on their lead and automation indexes", async () => {
     const { d1, spy, sql } = recording();
-    await handleRead(spy, { lead_id: "1", mid: "m1", at: NOW });
-    await graphStats(spy, 49);
+    await onReadReceipt(spy, { lead_id: "1", mid: "m1", at: NOW });
+    await flowGraphStats(spy, 49);
     const sent = sql.filter((s) => /\bflow_sends\b[^(]*WHERE[^(]*status = 'sent'/.test(s));
     expect(sent.length).toBeGreaterThanOrEqual(2);
     for (const s of sent) {

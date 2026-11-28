@@ -3,7 +3,7 @@
 // automations listen to and sends any it hasn't seen through the same handler as the webhook. Comments are stored by
 // id, so one already handled (by the webhook or an earlier pass) is skipped.
 
-import { handleComment, NEXT_POST } from "./comments";
+import { onComment, NEXT_POST } from "./comments";
 import * as db from "./db";
 import { alert } from "./health";
 import { graph } from "./meta";
@@ -20,7 +20,7 @@ interface RawComment {
   from?: { id?: string; username?: string };
 }
 
-export async function syncComments(env: Env, now: number): Promise<number> {
+export async function pullComments(env: Env, now: number): Promise<number> {
   const last = Number((await db.getSetting(env.DB, "comments_sync_at")) ?? 0);
   if (now - last < EVERY_MS) return 0;
   await db.setSetting(env.DB, "comments_sync_at", String(now));
@@ -62,7 +62,7 @@ export async function syncComments(env: Env, now: number): Promise<number> {
         if (!c.from?.id || !c.text || c.from.id === me) continue; // our own public replies
         const seen = await env.DB.prepare(`SELECT 1 FROM comments WHERE comment_id = ?1`).bind(c.id).first();
         if (seen) continue;
-        await handleComment(env.DB, token, env.SKOOL_LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: mediaId, text: c.text }, now);
+        await onComment(env.DB, token, env.SKOOL_LINK, { comment_id: c.id, lead_id: c.from.id, username: c.from.username ?? null, media_id: mediaId, text: c.text }, now);
         handled++;
       }
       url = !older && res.paging?.next ? res.paging.next.replace(/^https:\/\/graph\.instagram\.com\/v[\d.]+/, "") : null;

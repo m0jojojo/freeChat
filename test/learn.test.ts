@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
 import { MANUAL_NOTE } from "../src/dashboard";
-import { learnFromHandoffs, liveKnowledge } from "../src/learn";
+import { studyHandoffs, liveKnowledge } from "../src/learn";
 import type { Env } from "../src/setter";
 
 const LEAD = "111";
@@ -28,16 +28,16 @@ describe("learning from the owner's answers to handoffs", () => {
     await db.setSetting(env.DB, "community_facts", "# Live community facts");
     const extract = vi.fn(async () => ["No refunds, but you can cancel anytime in one click."]);
     await msg(3, "bot", "no refunds but u can cancel anytime in 1 click", T0 + 3 * MIN);
-    await learnFromHandoffs(env, T0 + 8 * MIN, extract);
+    await studyHandoffs(env, T0 + 8 * MIN, extract);
     expect(extract).not.toHaveBeenCalled(); // he might still be typing
-    await learnFromHandoffs(env, T0 + 14 * MIN, extract);
+    await studyHandoffs(env, T0 + 14 * MIN, extract);
     expect(extract).toHaveBeenCalledTimes(1);
     const [, known, convo] = extract.mock.calls[0] as unknown as [string, string, string];
     expect(known).toContain("# Live community facts");
     expect(convo).toBe(
       ["SETTER: hit me up whenever ur ready", "THEM: is there a refund policy", "(the setter handed this to the owner: asked about refunds)", "OWNER: no refunds but u can cancel anytime in 1 click"].join("\n"),
     );
-    await learnFromHandoffs(env, T0 + 20 * MIN, extract);
+    await studyHandoffs(env, T0 + 20 * MIN, extract);
     expect(extract).toHaveBeenCalledTimes(1);
     expect(await liveKnowledge(env.DB)).toBe(
       "# Live community facts\n\n# Answers I gave by hand before (use them)\n- No refunds, but you can cancel anytime in one click. (from my reply to @dex.044, 2026-10-29)",
@@ -51,7 +51,7 @@ describe("learning from the owner's answers to handoffs", () => {
       .bind(LEAD, MANUAL_NOTE, T0 + MIN)
       .run();
     await msg(3, "bot", "nah no refunds", T0 + MIN);
-    await learnFromHandoffs(env, T0 + 15 * MIN, extract);
+    await studyHandoffs(env, T0 + 15 * MIN, extract);
     expect(extract).toHaveBeenCalledTimes(1);
     expect(await db.getSetting(env.DB, "learned_knowledge")).toBeNull(); // the model found nothing reusable
 
@@ -60,7 +60,7 @@ describe("learning from the owner's answers to handoffs", () => {
       .bind(LEAD, T0 + MIN)
       .run();
     await second.msg(3, "bot", "the AI's own answer", T0 + MIN + 5_000);
-    await learnFromHandoffs(second.env, T0 + 15 * MIN, extract);
+    await studyHandoffs(second.env, T0 + 15 * MIN, extract);
     expect(extract).toHaveBeenCalledTimes(1);
     const row = await second.env.DB.prepare(`SELECT learned_at FROM drafts WHERE id = 10`).first<{ learned_at: number | null }>();
     expect(row?.learned_at).toBe(T0 + 15 * MIN);
@@ -71,10 +71,10 @@ describe("learning from the owner's answers to handoffs", () => {
     await env.DB.prepare(`UPDATE drafts SET bubbles = '["lemme double check that for u"]', status = 'sent' WHERE id = 10`).run();
     await msg(3, "bot", "lemme double check that for u", T0 + 10_000);
     const extract = vi.fn(async () => []);
-    await learnFromHandoffs(env, T0 + 30 * MIN, extract);
+    await studyHandoffs(env, T0 + 30 * MIN, extract);
     expect(extract).not.toHaveBeenCalled();
     await msg(4, "bot", "no refunds but u can cancel anytime", T0 + 31 * MIN);
-    await learnFromHandoffs(env, T0 + 45 * MIN, extract);
+    await studyHandoffs(env, T0 + 45 * MIN, extract);
     expect((extract.mock.calls[0] as unknown as string[])[2]).toContain("OWNER: no refunds but u can cancel anytime");
     expect((extract.mock.calls[0] as unknown as string[])[2]).not.toContain("OWNER: lemme double check");
   });
@@ -89,7 +89,7 @@ describe("learning from the owner's answers to handoffs", () => {
     await env.DB.prepare(`INSERT INTO leads (subscriber_id, created_at) VALUES ('other', ?1)`).bind(T0).run();
     await msg(3, "bot", "no refunds", T0 + MIN);
     const extract = vi.fn(async () => []);
-    await learnFromHandoffs(env, T0 + 15 * MIN, extract);
+    await studyHandoffs(env, T0 + 15 * MIN, extract);
     expect(extract).toHaveBeenCalledTimes(1);
   });
 });

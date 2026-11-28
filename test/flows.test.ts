@@ -5,8 +5,8 @@ vi.mock("../src/brain", async (orig) => ({ ...(await orig<typeof import("../src/
 
 import { decide } from "../src/brain";
 import * as db from "../src/db";
-import { drainComments } from "../src/comments";
-import { buildMessage, flowTypingMs, ORIGIN, resumeInbound, runDueFlows } from "../src/flows";
+import { flushCommentQueue } from "../src/comments";
+import { buildMessage, flowTypingDelayMs, ORIGIN, resumeInbound, processDueFlows } from "../src/flows";
 import worker from "../src/index";
 import { hmacHex } from "../src/meta";
 import { pace, tick, type Env } from "../src/setter";
@@ -304,9 +304,9 @@ describe("multi-step flows", () => {
   });
 
   it("after a pause, every later message in the walk shows typing dots, in step with its length and inside the walk's time", async () => {
-    expect(flowTypingMs("yo", 0.5)).toBe(700);
-    expect(flowTypingMs("x".repeat(100), 0.5)).toBe(1800);
-    expect(flowTypingMs("x".repeat(900), 0.5)).toBe(2500);
+    expect(flowTypingDelayMs("yo", 0.5)).toBe(700);
+    expect(flowTypingDelayMs("x".repeat(100), 0.5)).toBe(1800);
+    expect(flowTypingDelayMs("x".repeat(900), 0.5)).toBe(2500);
     const env = await connected();
     const slept: number[] = [];
     const nap = vi.spyOn(pace, "sleep").mockImplementation(async (ms) => void slept.push(ms));
@@ -352,10 +352,10 @@ describe("multi-step flows", () => {
     expect(click.headers.get("Location")).toBe("https://notion.so/guide");
 
     const run = (await env.DB.prepare(`SELECT * FROM flow_runs`).first<{ run_at: number }>())!;
-    await runDueFlows(env, run.run_at - 1000);
+    await processDueFlows(env, run.run_at - 1000);
     expect(sends()).toHaveLength(2);
     // The second tap was a lead message after the run was scheduled, so the chat moved on: cancelled.
-    await runDueFlows(env, run.run_at);
+    await processDueFlows(env, run.run_at);
     expect(sends()).toHaveLength(2);
     expect((await env.DB.prepare(`SELECT status FROM flow_runs`).first<{ status: string }>())?.status).toBe("cancelled");
 
@@ -379,8 +379,8 @@ describe("multi-step flows", () => {
     await post(env, dm("m1", { text: "whop" }));
     await post(env, tap("Send the Link!", "b:1:nx"));
     const run = (await env.DB.prepare(`SELECT * FROM flow_runs`).first<{ run_at: number }>())!;
-    await runDueFlows(env, run.run_at);
-    await runDueFlows(env, run.run_at); // claimed once
+    await processDueFlows(env, run.run_at);
+    await processDueFlows(env, run.run_at); // claimed once
     expect(sent()[2]).toEqual({ text: "did u check out the guide?" });
     expect(sends()).toHaveLength(3);
 
@@ -391,7 +391,7 @@ describe("multi-step flows", () => {
     await env2.DB.prepare(`UPDATE flow_runs SET run_at = 0`).run();
     await env2.DB.prepare(`UPDATE leads SET last_inbound_at = ?1`).bind(Date.now() - 25 * 60 * MIN).run();
     const before = sends().length;
-    await runDueFlows(env2, Date.now());
+    await processDueFlows(env2, Date.now());
     expect(sends()).toHaveLength(before);
   });
 
@@ -509,9 +509,9 @@ describe("a database restart mid-way", () => {
     d.heal();
     expect(await commentStatus(env)).toBe("new");
     await post(env, comment("guide pls")); // Instagram's retry finds it saved
-    await drainComments(env.DB, "tok", LINK, Date.now() + 30_000); // too soon: its webhook could still be running
+    await flushCommentQueue(env.DB, "tok", LINK, Date.now() + 30_000); // too soon: its webhook could still be running
     expect(privateReplies()).toHaveLength(0);
-    await drainComments(env.DB, "tok", LINK, Date.now() + 2 * MIN);
+    await flushCommentQueue(env.DB, "tok", LINK, Date.now() + 2 * MIN);
     expect(privateReplies()).toHaveLength(1);
     expect(await commentStatus(env)).toBe("sent");
   });
@@ -524,7 +524,7 @@ describe("a database restart mid-way", () => {
     await post(env, comment("guide"));
     d.heal();
     expect(await env.DB.prepare(`SELECT status FROM flow_starts`).first<{ status: string }>()).toEqual({ status: "sending" });
-    await drainComments(env.DB, "tok", LINK, Date.now() + 2 * MIN);
+    await flushCommentQueue(env.DB, "tok", LINK, Date.now() + 2 * MIN);
     expect(privateReplies()).toHaveLength(1);
     expect(await commentStatus(env)).toBe("sent");
   });

@@ -57,7 +57,7 @@ export const syncText = (m: ApiMessage) => {
 // Rich fields so missed messages get their structure too; if Instagram rejects them (code 100), the old set.
 let richFields = true;
 
-export async function syncRecent(env: Env, now: number): Promise<number> {
+export async function pullRecent(env: Env, now: number): Promise<number> {
   const token = await db.getSetting(env.DB, "ig_token");
   if (!token) return 0;
   let me = await db.getSetting(env.DB, ME_KEY);
@@ -78,7 +78,7 @@ export async function syncRecent(env: Env, now: number): Promise<number> {
       if (!richFields || pageNo || !/code 100\b/.test(String(e))) throw e;
       richFields = false;
       console.error("sync: rich message fields rejected, using the plain ones:", e);
-      return syncRecent(env, now);
+      return pullRecent(env, now);
     }
     let reachedOld = false;
     for (const c of page.data) {
@@ -119,13 +119,13 @@ async function syncThread(env: Env, token: string, other: { id: string; username
     const text = syncText(m);
     if (m.from?.id === me) {
       // Someone on our side answered: stale drafts and nudges go, but no pause (could have been Manychat).
-      if (await db.recordEcho(env.DB, other.id, text, m.id, at)) {
+      if (await db.storeEcho(env.DB, other.id, text, m.id, at)) {
         await env.DB.prepare(`UPDATE leads SET followup_due_at = NULL WHERE subscriber_id = ?1`).bind(other.id).run();
       }
     } else {
       const known = await db.getLead(env.DB, other.id);
       const profile = known?.username ? null : await fetchProfile(token, other.id);
-      await db.recordInbound(env.DB, { subscriber_id: other.id, username: profile?.username ?? other.username ?? null, first_name: profile?.name ?? null, text, mid: m.id }, at);
+      await db.storeInbound(env.DB, { subscriber_id: other.id, username: profile?.username ?? other.username ?? null, first_name: profile?.name ?? null, text, mid: m.id }, at);
       if (profile) await saveProfile(env.DB, other.id, profile, Date.now());
     }
     await saveParts(env.DB, m.id, partsFromApi(m).filter((p) => p.type !== "unsupported" || !m.message));

@@ -10,9 +10,9 @@ import { markOutgoing } from "./autonomy";
 import { matches, type Trigger } from "./comments";
 import * as db from "./db";
 import { DB_BLIP, logError } from "./health";
-import { findByName, loadGraph, moreOf, publish, triggersOf, type ActionItem, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
-import { fillLink } from "./manychat";
-import { fetchProfile, graph, messagingOf, metaHeld, metaHeldUntil, midKey, RATE_LIMITED, senderAction, subscribe, type MetaEvent, type Routed } from "./meta";
+import { findByName, readGraph, moreOf, publish, triggerListOf, type ActionItem, type Bubble, type Graph, type MessageData, type Node, type QuickReply, type Rule, type Variant } from "./graph";
+import { injectLink } from "./manychat";
+import { fetchProfile, graph, messagingEntries, metaPaused, metaPausedUntil, midKey, RATE_LIMITED, senderAction, subscribe, type MetaEvent, type Routed } from "./meta";
 import { pace, type Env } from "./setter";
 
 const INLINE_DELAY_S = 15; // webhook work gets about 30s after the response
@@ -20,8 +20,8 @@ const WALK_SLEEP_MS = 20_000; // pauses + typing one walk may spend; the sends t
 
 // How long the typing dots show before a flow message: far faster than a person (a whole automation has to fit in one
 // walk), but still in step with its length, so a one-liner pops out and a paragraph takes a moment. 18ms a character,
-// 0.7s to 2.5s, never the same twice. (The AI setter's replies keep the slower, human typingMs.)
-export function flowTypingMs(text: string, rand = Math.random()): number {
+// 0.7s to 2.5s, never the same twice. (The AI setter's replies keep the slower, human typingDelayMs.)
+export function flowTypingDelayMs(text: string, rand = Math.random()): number {
   return Math.round(Math.min(2500, Math.max(700, text.length * 18)) * (0.85 + rand * 0.3));
 }
 
@@ -48,7 +48,7 @@ export interface FlowSend {
 type Recipient = { id: string } | { comment_id: string };
 type FlowEnv = Pick<Env, "DB" | "SKOOL_LINK">;
 
-// What parseWebhook flattens away: the raw text (story replies get a prefix there), quick-reply payloads, and
+// What decodeWebhook flattens away: the raw text (story replies get a prefix there), quick-reply payloads, and
 // whether it was a story reply (and to which story) or a story mention. Keyed by mid.
 export interface Signal {
   text: string;
@@ -74,7 +74,7 @@ const entries = (payload: unknown): RawEntry[] => {
 export function flowSignals(payload: unknown): Map<string, Signal> {
   const out = new Map<string, Signal>();
   for (const entry of entries(payload)) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const m = ev.message;
       if (!m?.mid || m.is_echo) continue;
       out.set(m.mid, {
@@ -98,10 +98,10 @@ export interface Postback {
   key: string | null; // the tap's own <account>:<thread>:<item>, the same whichever app it reached (midKey)
 }
 
-export function parsePostbacks(payload: unknown): Postback[] {
+export function decodePostbacks(payload: unknown): Postback[] {
   const out: Postback[] = [];
   for (const entry of entries(payload)) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const pb = ev.postback;
       const lead_id = ev.sender?.id;
       if (!pb?.payload || !lead_id || lead_id === entry.id) continue;
@@ -119,10 +119,10 @@ export interface Read {
   at: number;
 }
 
-export function parseReads(payload: unknown): Read[] {
+export function decodeReads(payload: unknown): Read[] {
   const out: Read[] = [];
   for (const entry of entries(payload)) {
-    for (const ev of messagingOf(entry)) {
+    for (const ev of messagingEntries(entry)) {
       const lead_id = ev.sender?.id;
       if (!ev.read?.mid || !lead_id || lead_id === entry.id) continue;
       out.push({ lead_id, mid: ev.read.mid, at: ev.timestamp ?? Date.now() });
@@ -131,7 +131,7 @@ export function parseReads(payload: unknown): Read[] {
   return out;
 }
 
-export async function handleRead(d: D1Database, r: Read): Promise<void> {
+export async function onReadReceipt(d: D1Database, r: Read): Promise<void> {
   const seen = await d
     .prepare(`SELECT created_at FROM messages WHERE (mid = ?1 OR mkey = ?3) AND +subscriber_id = ?2`) // +: by id, not the whole thread
     .bind(r.mid, r.lead_id, midKey(r.mid))
@@ -151,13 +151,13 @@ export function buildMessage(
   sendId: number,
   link: string,
 ): { message: object; text: string; url: string | null; urls: Record<string, string> } {
-  const [text] = fillLink([b.text], link);
+  const [text] = injectLink([b.text], link);
   const buttons: object[] = [];
   const labels: string[] = [];
   const urls: Record<string, string> = {};
   for (const x of b.buttons) {
     if (x.url !== undefined) {
-      const url = fillLink([x.url], link)[0];
+      const url = injectLink([x.url], link)[0];
       urls[x.id] = url;
       buttons.push({ type: "web_url", url: `${ORIGIN}/f/${sendId}/${x.id}`, title: x.title });
       labels.push(`${x.title} (${url})`);
@@ -197,7 +197,7 @@ export interface Sent {
 
 // Sends one bubble and logs it in flow_sends. Does not write the thread; callers do (comment-to-DM puts the comment
 // in first). Throws on failure, after marking the send failed.
-export async function sendFlowMessage(
+export async function deliverFlowMessage(
   env: FlowEnv,
   token: string,
   recipient: Recipient,
@@ -230,7 +230,7 @@ export async function sendFlowMessage(
       await fail(e);
       throw e;
     }
-    const [plain] = fillLink([[b.text, ...Object.values(built.urls)].filter(Boolean).join("\n")], env.SKOOL_LINK);
+    const [plain] = injectLink([[b.text, ...Object.values(built.urls)].filter(Boolean).join("\n")], env.SKOOL_LINK);
     await markOutgoing(env.DB, leadId, [plain], now);
     try {
       res = await post(token, recipient, { text: plain });
@@ -250,7 +250,7 @@ export async function sendFlowMessage(
 
 // Our row wins over the echo: if the echo landed first it stored "[template]", so overwrite the text. An echo under the
 // other login's id (around a switch) is the same message: no second row.
-export const recordBot = (d: D1Database, leadId: string, text: string, mid: string, now: number) =>
+export const storeBot = (d: D1Database, leadId: string, text: string, mid: string, now: number) =>
   d
     .prepare(
       `INSERT INTO messages (subscriber_id, role, text, created_at, mid, mkey) SELECT ?1, 'bot', ?2, ?3, ?4, ?5
@@ -289,7 +289,7 @@ interface Run {
 // delay it isn't cancelled when they write meanwhile: they asked for it (a tap, a keyword) and haven't had it yet.
 const LIMITED_PREFIX = "rl:";
 async function parkLimited(run: Run, node: string, bubble: number): Promise<void> {
-  const at = Math.max(metaHeldUntil(), run.now) + Math.floor(Math.random() * 60_000); // spread out, not all in one minute
+  const at = Math.max(metaPausedUntil(), run.now) + Math.floor(Math.random() * 60_000); // spread out, not all in one minute
   await run.env.DB.prepare(`INSERT INTO flow_runs (trigger_id, subscriber_id, after_position, node_id, after_msg_id, run_at, created_at) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)`)
     .bind(run.t.id, run.lead, `${LIMITED_PREFIX}${bubble}:${node}`, Number.MAX_SAFE_INTEGER, at, run.now)
     .run();
@@ -353,7 +353,7 @@ async function step(run: Run, n: Node): Promise<string | null> {
         // bubble goes out, and the rest of the flow waits for them to tap or answer.
         if (run.first) return null;
         if (!bubbles.length) return target(run.g, n.id, "next");
-        run.first = await sendFlowMessage(run.env, run.token, { comment_id: run.comment }, run.lead, run.t.id, n.id, 0, bubbles[0], m.quick_replies, run.now);
+        run.first = await deliverFlowMessage(run.env, run.token, { comment_id: run.comment }, run.lead, run.t.id, n.id, 0, bubbles[0], m.quick_replies, run.now);
         return null;
       }
       if (!inWindow(await db.getLead(d, run.lead), run.now)) return null;
@@ -361,7 +361,7 @@ async function step(run: Run, n: Node): Promise<string | null> {
       run.resume = undefined;
       for (const [i, b] of bubbles.entries()) {
         if (i < from) continue;
-        const ms = flowTypingMs(b.text);
+        const ms = flowTypingDelayMs(b.text);
         // Out of time for this walk: the rest still goes out, just without the dots.
         if (run.typing && run.slept + ms <= WALK_SLEEP_MS) {
           await senderAction(run.token, run.lead, "typing_on").catch(() => {});
@@ -371,19 +371,19 @@ async function step(run: Run, n: Node): Promise<string | null> {
         }
         let sent: Sent;
         try {
-          sent = await sendFlowMessage(run.env, run.token, { id: run.lead }, run.lead, run.t.id, n.id, i, b, i === bubbles.length - 1 ? m.quick_replies : [], run.now);
+          sent = await deliverFlowMessage(run.env, run.token, { id: run.lead }, run.lead, run.t.id, n.id, i, b, i === bubbles.length - 1 ? m.quick_replies : [], run.now);
         } catch (e) {
           if (!RATE_LIMITED.test(String(e)) || run.park === false) throw e;
           await parkLimited(run, n.id, i);
           return null;
         }
-        await recordBot(d, run.lead, sent.text, sent.mid, run.now).run();
+        await storeBot(d, run.lead, sent.text, sent.mid, run.now).run();
       }
       return target(run.g, n.id, "next");
     }
     case "delay": {
       // A short delay (a few seconds) is a person pausing, then typing: a quiet wait, then every message after it in
-      // this walk shows typing dots first (flowTypingMs), all inside this walk. Longer ones park for the minute cron.
+      // this walk shows typing dots first (flowTypingDelayMs), all inside this walk. Longer ones park for the minute cron.
       const secs = n.data.seconds ?? 0;
       if (secs <= INLINE_DELAY_S && !run.comment) {
         await pace.sleep(secs * 1000);
@@ -428,7 +428,7 @@ async function step(run: Run, n: Node): Promise<string | null> {
         if (a.type === "set_stage" && v) await d.prepare(`UPDATE leads SET stage = ?2 WHERE subscriber_id = ?1`).bind(run.lead, v).run();
         if (a.type === "pause_ai") await db.setLeadStatus(d, run.lead, "paused", "admin");
         if (a.type === "resume_ai") await db.setLeadStatus(d, run.lead, "active");
-        if (a.type === "start_automation" && Number(v)) await startFlow(run.env, run.token, Number(v), run.lead, run.now);
+        if (a.type === "start_automation" && Number(v)) await beginFlow(run.env, run.token, Number(v), run.lead, run.now);
         // The AI setter takes it from here: make sure it's on for them, and the flow ends.
         if (a.type === "handoff") {
           await d.prepare(`UPDATE leads SET status = 'active', paused_reason = NULL, paused_at = NULL WHERE subscriber_id = ?1 AND status = 'paused'`).bind(run.lead).run();
@@ -469,7 +469,7 @@ const makeRun = async (env: FlowEnv, token: string, t: Trigger, lead: string, no
   env,
   token,
   t,
-  g: await loadGraph(env.DB, t),
+  g: await readGraph(env.DB, t),
   lead,
   now,
   text: null,
@@ -512,7 +512,7 @@ async function enter(env: FlowEnv, token: string, t: Trigger, lead: string, now:
   return run;
 }
 
-export async function startFlow(env: FlowEnv, token: string, triggerId: number, leadId: string, now: number, text: string | null = null, via: string | null = null, park = true): Promise<boolean> {
+export async function beginFlow(env: FlowEnv, token: string, triggerId: number, leadId: string, now: number, text: string | null = null, via: string | null = null, park = true): Promise<boolean> {
   const t = await getTrigger(env.DB, triggerId);
   if (!live(t)) return false;
   return Boolean(await enter(env, token, t, leadId, now, { text, park }, via));
@@ -520,16 +520,16 @@ export async function startFlow(env: FlowEnv, token: string, triggerId: number, 
 
 // Comment-to-DM: the flow's first message goes out as the private reply. Null = nothing sent (already ran for them,
 // or the flow has no message before a delay); throws if Instagram refused it.
-export async function startCommentFlow(env: FlowEnv, token: string, t: Trigger, commentId: string, leadId: string, text: string, now: number): Promise<Sent | null> {
+export async function beginCommentFlow(env: FlowEnv, token: string, t: Trigger, commentId: string, leadId: string, text: string, now: number): Promise<Sent | null> {
   const run = await enter(env, token, t, leadId, now, { comment: commentId, text }, "main");
   return run?.first ?? null;
 }
 
 // A button or quick-reply tap. False = nothing to do (unknown payload, a button already tapped, nothing connected
 // to it): the tap stays in the thread as a lead message and the AI answers it.
-export async function handleTap(env: FlowEnv, token: string, leadId: string, payload: string, now: number): Promise<boolean> {
+export async function onTap(env: FlowEnv, token: string, leadId: string, payload: string, now: number): Promise<boolean> {
   const go = payload.match(/^go:(\d+)$/);
-  if (go) return startFlow(env, token, Number(go[1]), leadId, now);
+  if (go) return beginFlow(env, token, Number(go[1]), leadId, now);
   // n:<send> and q:<send>:<automation id> are what the old linear builder sent; they still work.
   const tap = payload.match(/^(n|b|q):(\d+)(?::([A-Za-z0-9_-]+))?$/);
   if (!tap) return false;
@@ -559,7 +559,7 @@ export async function handleTap(env: FlowEnv, token: string, leadId: string, pay
 
 async function runTap(env: FlowEnv, token: string, leadId: string, send: FlowSend, kind: string, port: string, now: number): Promise<boolean> {
   await env.DB.prepare(`UPDATE flow_sends SET tapped_at = COALESCE(tapped_at, ?2) WHERE id = ?1`).bind(send.id, now).run();
-  if (kind === "q" && /^\d+$/.test(port)) return Number(port) > 0 && startFlow(env, token, Number(port), leadId, now);
+  if (kind === "q" && /^\d+$/.test(port)) return Number(port) > 0 && beginFlow(env, token, Number(port), leadId, now);
   const t = await getTrigger(env.DB, send.trigger_id);
   if (!live(t)) return false;
   const node = send.node_id ?? (send.step_id ? `s${send.step_id}` : "m0");
@@ -569,8 +569,8 @@ async function runTap(env: FlowEnv, token: string, leadId: string, send: FlowSen
 // Called for each new inbound DM after it's recorded. Quick-reply taps first, then keyword automations (story
 // replies try story automations, the ones pinned to that story before any-story ones, then DM ones; mentions only
 // mention ones), then the welcome message for a lead who has never messaged before.
-export async function handleInboundFlow(env: Env, token: string, ev: MetaEvent, sig: Signal | undefined, isNew: boolean, now: number): Promise<boolean> {
-  if (sig?.payload && (await handleTap(env, token, ev.lead_id, sig.payload, now))) return true;
+export async function routeInboundFlow(env: Env, token: string, ev: MetaEvent, sig: Signal | undefined, isNew: boolean, now: number): Promise<boolean> {
+  if (sig?.payload && (await onTap(env, token, ev.lead_id, sig.payload, now))) return true;
   if (sig?.payload) return false; // a tap that did nothing is still not a keyword message
   if (await startTestRun(env, token, ev.lead_id, sig?.text ?? ev.text, now)) return true;
   const sources = sig?.mention ? ["mention"] : sig?.story ? ["story", "dm"] : ["dm"];
@@ -588,10 +588,10 @@ export async function handleInboundFlow(env: Env, token: string, ev: MetaEvent, 
   const due = owed.results.find((t) => t.keyword.split(",").some((k) => k.trim() !== "*" && matches(k, text)));
   // Counted on the automation's own DM keyword trigger when it has one for this word, else on the comment trigger.
   const dueVia = due && (moreOf(due).find((x) => x.source === "dm" && matches(x.keyword, text) && x.keyword.trim() !== "*")?.id ?? "main");
-  if (due && (await startFlow(env, token, due.id, ev.lead_id, now, text, dueVia))) return true;
+  if (due && (await beginFlow(env, token, due.id, ev.lead_id, now, text, dueVia))) return true;
   // Every trigger of every live automation: the main one and the When... card's others.
   const { results } = await env.DB.prepare(`SELECT * FROM triggers WHERE enabled = 1 AND deleted_at IS NULL ORDER BY id`).all<Trigger>();
-  const all = results.flatMap((t) => triggersOf(t).map((c) => ({ t, c })));
+  const all = results.flatMap((t) => triggerListOf(t).map((c) => ({ t, c })));
   const found = sources
     .flatMap((s) =>
       all
@@ -599,25 +599,25 @@ export async function handleInboundFlow(env: Env, token: string, ev: MetaEvent, 
         .sort((a, b) => Number(!a.c.media_id) - Number(!b.c.media_id)),
     )
     .find(({ c }) => c.source === "mention" || matches(c.keyword, text));
-  if (found) return startFlow(env, token, found.t.id, ev.lead_id, now, text, found.c.id);
+  if (found) return beginFlow(env, token, found.t.id, ev.lead_id, now, text, found.c.id);
   if (!isNew) return false;
   const welcome = await env.DB.prepare(`SELECT id FROM triggers WHERE enabled = 1 AND deleted_at IS NULL AND source = 'welcome' ORDER BY id LIMIT 1`).first<{ id: number }>();
-  return welcome ? startFlow(env, token, welcome.id, ev.lead_id, now, text, "main") : false;
+  return welcome ? beginFlow(env, token, welcome.id, ev.lead_id, now, text, "main") : false;
 }
 
 // Postbacks become lead messages ("[tapped] Send me the link") so the thread shows them and they open the 24h
 // window, then run their payload.
-export async function handlePostback(env: Env, token: string, pb: Postback, now: number): Promise<void> {
+export async function onPostback(env: Env, token: string, pb: Postback, now: number): Promise<void> {
   const known = await db.getLead(env.DB, pb.lead_id);
   const profile = known?.username ? { username: known.username, name: null } : await fetchProfile(token, pb.lead_id);
   // One row per tap even when both logins' apps deliver it (src/index.ts): by the tap's own key where it has one.
   const mid = `pb:${pb.lead_id}:${pb.key ?? pb.at}`;
-  const fresh = await db.recordInbound(
+  const fresh = await db.storeInbound(
     env.DB,
     { subscriber_id: pb.lead_id, username: profile.username, first_name: profile.name, text: `[tapped] ${pb.title}`.trim(), mid, pending: pendingFlow({ tap: pb.payload }, now) },
     pb.at,
   );
-  if (fresh) await finishInbound(env.DB, mid, "button tap", `${pb.lead_id} ${pb.payload}`, now, () => handleTap(env, token, pb.lead_id, pb.payload, now));
+  if (fresh) await finishInbound(env.DB, mid, "button tap", `${pb.lead_id} ${pb.payload}`, now, () => onTap(env, token, pb.lead_id, pb.payload, now));
 }
 
 // ---------- picking up after a database restart ----------
@@ -644,11 +644,11 @@ async function finishInbound(d: D1Database, mid: string, kind: string, ref: stri
 }
 
 export const inboundFlow = (env: Env, token: string, ev: MetaEvent, sig: Signal | undefined, isNew: boolean, now: number) =>
-  finishInbound(env.DB, ev.mid, "DM flow", `${ev.lead_id} ${ev.mid}`, now, () => handleInboundFlow(env, token, ev, sig, isNew, now));
+  finishInbound(env.DB, ev.mid, "DM flow", `${ev.lead_id} ${ev.mid}`, now, () => routeInboundFlow(env, token, ev, sig, isNew, now));
 
 // Cron: DMs and taps whose automation the database cut off, and messages left "sending" by one.
 export async function resumeInbound(env: Env, now: number): Promise<number> {
-  if (metaHeld(now)) return 0; // Meta's rate limit: they wait (src/meta.ts)
+  if (metaPaused(now)) return 0; // Meta's rate limit: they wait (src/meta.ts)
   await env.DB.prepare(`UPDATE flow_sends SET status = 'failed', error = 'interrupted: the database restarted mid-send' WHERE status = 'sending' AND created_at < ?1`)
     .bind(now - 10 * 60_000)
     .run();
@@ -667,7 +667,7 @@ export async function resumeInbound(env: Env, now: number): Promise<number> {
       continue;
     }
     n++;
-    if (p.tap !== undefined) await finishInbound(env.DB, r.mid, "button tap", `${r.subscriber_id} ${p.tap}`, now, () => handleTap(env, token, r.subscriber_id, p.tap!, now));
+    if (p.tap !== undefined) await finishInbound(env.DB, r.mid, "button tap", `${r.subscriber_id} ${p.tap}`, now, () => onTap(env, token, r.subscriber_id, p.tap!, now));
     else {
       const ev: MetaEvent = { kind: "inbound", lead_id: r.subscriber_id, mid: r.mid, text: p.text ?? "", at: p.at, attachments: [], parts: [], app_id: null };
       await inboundFlow(env, token, ev, p.sig, Boolean(p.isNew), now);
@@ -677,8 +677,8 @@ export async function resumeInbound(env: Env, now: number): Promise<number> {
 }
 
 // Cron: smart delays that are due. Cancelled when the lead has said anything since (they're in a live chat now).
-export async function runDueFlows(env: Env, now: number): Promise<void> {
-  if (metaHeld(now)) return; // Meta's rate limit: they wait (src/meta.ts)
+export async function processDueFlows(env: Env, now: number): Promise<void> {
+  if (metaPaused(now)) return; // Meta's rate limit: they wait (src/meta.ts)
   // A batch a minute, so what a rate limit parked (parkLimited) doesn't all go out in the minute it lifts.
   const { results } = await env.DB.prepare(`SELECT * FROM flow_runs WHERE status = 'scheduled' AND run_at <= ?1 ORDER BY run_at, id LIMIT 100`)
     .bind(now)
@@ -769,7 +769,7 @@ export async function saveMenu(env: Env, token: string, lines: string): Promise<
     const ctas = await Promise.all(
       rows.map(async (l) => {
         const [title, url] = l.split(/\s*\|\s*/, 2);
-        if (url) return { type: "web_url", title, url: fillLink([url], env.SKOOL_LINK)[0] };
+        if (url) return { type: "web_url", title, url: injectLink([url], env.SKOOL_LINK)[0] };
         const [label, target] = l.split(/\s*>\s*/, 2);
         const id = target ? await findByName(env.DB, target) : 0;
         return { type: "postback", title: label, payload: id ? `go:${id}` : "menu" };
@@ -818,5 +818,5 @@ async function startTestRun(env: FlowEnv, token: string, lead: string, text: str
     env.DB.prepare(`DELETE FROM flow_starts WHERE trigger_id = ?1 AND subscriber_id = ?2`).bind(t.trigger, lead),
     env.DB.prepare(`UPDATE flow_runs SET status = 'cancelled' WHERE trigger_id = ?1 AND subscriber_id = ?2 AND status = 'scheduled'`).bind(t.trigger, lead),
   ]);
-  return startFlow(env, token, t.trigger, lead, now, text);
+  return beginFlow(env, token, t.trigger, lead, now, text);
 }

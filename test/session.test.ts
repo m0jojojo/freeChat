@@ -3,7 +3,7 @@ import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
 import worker from "../src/index";
 import { hasSession, sessionCookie } from "../src/session";
-import { graph, hmacHex, useAccount, useOtherToken } from "../src/meta";
+import { graph, hmacHex, useAccount, tryAlternateToken } from "../src/meta";
 import type { Env } from "../src/setter";
 
 const OWNER = "17840000000000001";
@@ -287,12 +287,12 @@ describe("graph()", () => {
     useAccount("1784");
     const send = (body: object) => graph<{ message_id: string }>("/me/messages", { method: "POST", headers: { Authorization: "Bearer EAAnew", "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-    useOtherToken(null);
+    tryAlternateToken(null);
     await expect(send({ recipient: { id: "5" }, message: { text: "a" } })).rejects.toThrow(/not the thread owner/);
     expect(seen).toHaveLength(1); // an install that never moved: nothing to retry with
 
     seen.length = 0;
-    useOtherToken("IGAAold");
+    tryAlternateToken("IGAAold");
     expect(await send({ recipient: { id: "5" }, message: { text: "b" }, reply_to: { mid: "bmV3X2lnX2RtX2new" } })).toEqual({ message_id: "aWdfZAold" });
     expect(seen.map((s) => [s.url, s.auth])).toEqual([
       ["https://graph.facebook.com/v26.0/1784/messages", "Bearer EAAnew"],
@@ -310,7 +310,7 @@ describe("graph()", () => {
     seen.length = 0;
     await expect(graph("/me/conversations?user_id=5", { headers: { Authorization: "Bearer EAAnew" } })).rejects.toThrow(); // only messages retry
     expect(seen).toHaveLength(1);
-    useOtherToken(null);
+    tryAlternateToken(null);
   });
 });
 

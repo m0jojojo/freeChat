@@ -1,18 +1,18 @@
-import { refreshProfiles } from "./profiles";
-import { syncRecent } from "./sync";
-import { DISCLOSE, DISCLOSURE, AUTOPILOT_MAX_DELAY_MS, clearOutgoing, leadsNeedingFollowUp, lockLead, markOutgoing, resumeManualPauses, scheduleFollowUp, unlockLead } from "./autonomy";
+import { updateProfiles } from "./profiles";
+import { pullRecent } from "./sync";
+import { DISCLOSE, DISCLOSURE, AUTOPILOT_MAX_DELAY_MS, clearOutgoing, leadsAwaitingFollowUp, lockLead, markOutgoing, resumeManualPauses, queueFollowUp, unlockLead } from "./autonomy";
 import { decide, FOLLOW_UP_ASK, type Decision } from "./brain";
 import { pruneMediaCache, saveReplyTo } from "./attachments";
 import * as db from "./db";
 import { logError } from "./health";
-import { fillTracked, leadMagnet, liveMagnets } from "./links";
+import { injectTracked, leadMagnet, liveMagnets } from "./links";
 import { liveKnowledge } from "./learn";
-import { aiBlocker } from "./ready";
+import { assistantGate } from "./ready";
 import { customerLine } from "./roster";
 import { ping } from "./live";
 import { enrichPending } from "./media";
-import { findByIgId, sendBubbles } from "./manychat";
-import { metaBusy, metaHeld, midKey, otherLoginMid, react, refreshToken, senderAction, sendText, unifiedToken } from "./meta";
+import { findByIgId, deliverBubbles } from "./manychat";
+import { metaOverloaded, metaPaused, midKey, otherLoginMid, react, renewToken, senderAction, deliverText, unifiedToken } from "./meta";
 import { meter } from "./usage";
 
 export interface Env {
@@ -48,7 +48,7 @@ export interface SendJob {
 
 // How long "typing..." shows for a bubble: 100 words a minute (500 characters, 120ms each), so a "W" is quick and a
 // real answer takes a while. At least 1s, at most 20s (Instagram drops the dots after about 20s), never the same twice.
-export function typingMs(text: string, rand = Math.random()): number {
+export function typingDelayMs(text: string, rand = Math.random()): number {
   return Math.round(Math.min(20_000, Math.max(1000, text.length * 120)) * (0.85 + rand * 0.3));
 }
 export const pace = { sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
@@ -69,7 +69,7 @@ async function deliver(
   stop?: () => Promise<boolean>,
 ): Promise<(string | null)[]> {
   if (env.TRANSPORT !== "meta" || lead.mc_id) {
-    await sendBubbles(env.MANYCHAT_API_KEY, lead.mc_id ?? lead.subscriber_id, bubbles);
+    await deliverBubbles(env.MANYCHAT_API_KEY, lead.mc_id ?? lead.subscriber_id, bubbles);
     return bubbles.map(() => null);
   }
   const token = await db.getSetting(env.DB, "ig_token");
@@ -83,10 +83,10 @@ async function deliver(
         const typedSince = !mids.length && typingAt ? typingAt : null;
         if (!mids.length && !typedSince) await senderAction(token, lead.subscriber_id, "mark_seen").then(() => pace.sleep(800 + Math.random() * 1200)).catch(() => {});
         await senderAction(token, lead.subscriber_id, "typing_on").catch(() => {});
-        await pace.sleep(Math.max(0, typingMs(text) - (typedSince ? Date.now() - typedSince : 0)));
+        await pace.sleep(Math.max(0, typingDelayMs(text) - (typedSince ? Date.now() - typedSince : 0)));
       }
       if (stop && (await stop())) break; // they wrote in the middle of it: drop the rest, their message gets its own reply
-      mids.push(await sendText(token, lead.subscriber_id, text, mids.length ? undefined : replyTo));
+      mids.push(await deliverText(token, lead.subscriber_id, text, mids.length ? undefined : replyTo));
     }
   } catch (e) {
     // Instagram's conversation routing gives Manychat every thread its flows start, and an Instagram Login app can't
@@ -96,7 +96,7 @@ async function deliver(
     const mc = await findByIgId(env.MANYCHAT_API_KEY, lead.subscriber_id, lead.first_name);
     if (!mc) throw e;
     await env.DB.prepare(`UPDATE leads SET mc_id = ?2 WHERE subscriber_id = ?1`).bind(lead.subscriber_id, mc).run();
-    await sendBubbles(env.MANYCHAT_API_KEY, mc, bubbles);
+    await deliverBubbles(env.MANYCHAT_API_KEY, mc, bubbles);
     return bubbles.map(() => null);
   }
   return mids;
@@ -152,7 +152,7 @@ async function onlyOurs(env: Env, leadId: string, lastLeadId: number, after: { r
 export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "reply" | "follow_up" = "reply"): Promise<db.Draft | null> {
   if (db.isGroup(lead.subscriber_id)) return null; // group chats: never
   if (await db.isFriend(env.DB, lead)) return null; // friends & family: never
-  if (aiBlocker(env)) return null; // no script or no API key yet: nothing to draft with
+  if (assistantGate(env)) return null; // no script or no API key yet: nothing to draft with
   if (!(await lockLead(env.DB, lead.subscriber_id, now))) return null;
   await ping(env, lead.subscriber_id); // the Inbox shows the AI typing
   try {
@@ -205,7 +205,7 @@ export async function draftFor(env: Env, lead: db.Lead, now: number, mode: "repl
 
 // Sends a pending draft (optionally with the owner's edited bubbles). Refuses outside the 24h window. `auto` = autopilot
 // sent it, which adds the one-time disclosure line.
-export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?: string[], opts: { auto?: boolean; replyTo?: string; typingAt?: number } = {}): Promise<void> {
+export async function deliverDraft(env: Env, draft: db.Draft, now: number, edited?: string[], opts: { auto?: boolean; replyTo?: string; typingAt?: number } = {}): Promise<void> {
   // Claim it first: the cron, the fast path and a double-tapped Send can all reach the same draft.
   const claim = await env.DB.prepare(`UPDATE drafts SET status = 'sending' WHERE id = ?1 AND status IN ('pending', 'failed')`).bind(draft.id).run();
   if (!claim.meta.changes) return;
@@ -217,7 +217,7 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
   const bubbles = edited ?? (JSON.parse(draft.bubbles) as string[]);
   const disclose = Boolean(DISCLOSE && opts.auto && bubbles.length && !lead.disclosed_at);
   if (bubbles.length) {
-    const out = await fillTracked(env, draft.subscriber_id, bubbles, now);
+    const out = await injectTracked(env, draft.subscriber_id, bubbles, now);
     if (disclose) out.push(DISCLOSURE);
     await markOutgoing(env.DB, lead.subscriber_id, out, now);
     // Autopilot stops between bubbles when the lead writes something new, like a person would.
@@ -269,7 +269,7 @@ export async function sendDraft(env: Env, draft: db.Draft, now: number, edited?:
   if (disclose) await env.DB.prepare(`UPDATE leads SET disclosed_at = ?2 WHERE subscriber_id = ?1`).bind(lead.subscriber_id, now).run();
   await ping(env, draft.subscriber_id);
   if (draft.action === "stop" || draft.action === "react") await db.setLeadStatus(env.DB, draft.subscriber_id, "done");
-  else if (bubbles.length && (draft.action === "reply" || draft.action === "follow_up")) await scheduleFollowUp(env.DB, lead, draft, now);
+  else if (bubbles.length && (draft.action === "reply" || draft.action === "follow_up")) await queueFollowUp(env.DB, lead, draft, now);
 }
 
 // A bubble we sent. The echo webhook can land before this insert: with a mid, OR IGNORE drops the copy (and the key
@@ -298,17 +298,17 @@ async function keepTokenFresh(env: Env, now: number): Promise<void> {
   const token = await db.getSetting(env.DB, "ig_token");
   const at = Number((await db.getSetting(env.DB, "ig_token_at")) ?? 0);
   if (!token || now - at < TOKEN_REFRESH_MS || unifiedToken(token)) return; // a Unified login token can't be refreshed
-  await db.setSetting(env.DB, "ig_token", await refreshToken(token));
+  await db.setSetting(env.DB, "ig_token", await renewToken(token));
   await db.setSetting(env.DB, "ig_token_at", String(now));
 }
 
 export async function tick(env: Env, now: number): Promise<void> {
   // What can wait does while Meta's rate limit holds or the budget is nearly used (RATE_LIMITED in src/meta.ts).
-  if (env.TRANSPORT === "meta" && !metaHeld(now)) {
+  if (env.TRANSPORT === "meta" && !metaPaused(now)) {
     await keepTokenFresh(env, now).catch((e) => logError(env.DB, "token refresh", null, e, now));
-    if (!metaBusy(now)) {
-      await refreshProfiles(env, now).catch((e) => logError(env.DB, "profiles", null, e, now));
-      await syncRecent(env, now).catch((e) => logError(env.DB, "DM sync", null, e, now)); // DMs the webhook dropped
+    if (!metaOverloaded(now)) {
+      await updateProfiles(env, now).catch((e) => logError(env.DB, "profiles", null, e, now));
+      await pullRecent(env, now).catch((e) => logError(env.DB, "DM sync", null, e, now)); // DMs the webhook dropped
     }
   }
 
@@ -329,13 +329,13 @@ export async function tick(env: Env, now: number): Promise<void> {
   // switched on one at a time (ai_on).
   // A few at a time, so a backlog clears in a fraction of the time (each draft is a model call of several seconds).
   const onlyAiOn = env.AUTOPILOT !== "true";
-  const waiting = await db.leadsNeedingDraft(env.DB, now, QUIET_MS, onlyAiOn);
+  const waiting = await db.leadsAwaitingDraft(env.DB, now, QUIET_MS, onlyAiOn);
   for (let i = 0; i < waiting.length; i += DRAFTS_AT_ONCE) {
     await Promise.all(
       waiting.slice(i, i + DRAFTS_AT_ONCE).map((lead) => draftFor(env, lead, now).catch((e) => logError(env.DB, "AI draft", lead.subscriber_id, e, now))),
     );
   }
-  for (const lead of await leadsNeedingFollowUp(env.DB, now, onlyAiOn)) {
+  for (const lead of await leadsAwaitingFollowUp(env.DB, now, onlyAiOn)) {
     try {
       // One shot: sending the nudge books the next one.
       await env.DB.prepare(`UPDATE leads SET followup_due_at = NULL WHERE subscriber_id = ?1`).bind(lead.subscriber_id).run();
@@ -359,7 +359,7 @@ export async function tick(env: Env, now: number): Promise<void> {
   // age it into settleStuckSends' race and could send it twice.
   for (const draft of due) {
     if (env.SEND_QUEUE && draft.send_after! > now - 90_000) await env.SEND_QUEUE.send({ draft_id: draft.id });
-    else await sendDraft(env, draft, now, undefined, { auto: true });
+    else await deliverDraft(env, draft, now, undefined, { auto: true });
   }
 }
 
@@ -373,7 +373,7 @@ async function settleStuckSends(env: Env, now: number): Promise<void> {
   for (const draft of results) {
     const lead = await db.getLead(env.DB, draft.subscriber_id);
     const bubbles = JSON.parse(draft.bubbles) as string[];
-    const out = lead ? await fillTracked(env, draft.subscriber_id, bubbles, now) : [];
+    const out = lead ? await injectTracked(env, draft.subscriber_id, bubbles, now) : [];
     const { results: ours } = await env.DB.prepare(`SELECT text FROM messages WHERE subscriber_id = ?1 AND role = 'bot' AND id > ?2`)
       .bind(draft.subscriber_id, draft.after_message_id)
       .all<{ text: string }>();
@@ -387,7 +387,7 @@ async function settleStuckSends(env: Env, now: number): Promise<void> {
       .first();
     if (lead && said.length && !answered) {
       if (draft.action === "stop") await db.setLeadStatus(env.DB, lead.subscriber_id, "done");
-      else if (draft.action === "reply" || draft.action === "follow_up") await scheduleFollowUp(env.DB, lead, draft, now);
+      else if (draft.action === "reply" || draft.action === "follow_up") await queueFollowUp(env.DB, lead, draft, now);
     }
     await ping(env, draft.subscriber_id);
   }
@@ -395,14 +395,14 @@ async function settleStuckSends(env: Env, now: number): Promise<void> {
 
 // Queue consumer: one autopilot send per job, a batch's jobs side by side (each types for seconds, and one lead
 // shouldn't wait on another's typing). The send claims the draft, so a job that lost the race does nothing.
-export async function runSendJobs(env: Env, jobs: SendJob[]): Promise<void> {
+export async function processSendJobs(env: Env, jobs: SendJob[]): Promise<void> {
   await Promise.all(
     jobs.map(async (job) => {
       const draft = await db.getDraft(env.DB, job.draft_id);
       if (draft?.status !== "pending") return;
       const lead = await db.getLead(env.DB, draft.subscriber_id);
       if (!lead || !sendable(lead, draft)) return;
-      await sendDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: job.typing_at }).catch((e) => logError(env.DB, "send job", `draft ${job.draft_id}`, e));
+      await deliverDraft(env, draft, Date.now(), undefined, { auto: true, typingAt: job.typing_at }).catch((e) => logError(env.DB, "send job", `draft ${job.draft_id}`, e));
     }),
   );
 }

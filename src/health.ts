@@ -4,7 +4,7 @@
 
 import { ORIGIN } from "./brand";
 import * as db from "./db";
-import { metaHeld, metaHeldUntil } from "./meta";
+import { metaPaused, metaPausedUntil } from "./meta";
 import type { Env } from "./setter";
 
 const MIN = 60_000;
@@ -29,7 +29,7 @@ export async function alert(env: Env, kind: string, title: string, body: string,
 }
 
 // A failure that used to reach only console.error (gone unless someone was tailing the Worker at that moment): also kept
-// in D1 `errors`, so the Dashboard's Problems card and checkHealth see it. Never throws: logging must not break the caller.
+// in D1 `errors`, so the Dashboard's Problems card and runHealthCheck see it. Never throws: logging must not break the caller.
 export async function logError(d1: D1Database, kind: string, ref: string | null, e: unknown, now = Date.now()): Promise<void> {
   console.error(`${kind}${ref ? ` (${ref})` : ""}:`, e);
   const detail = e instanceof Error ? [e.message, ...(e.stack?.split("\n").slice(1, 4) ?? [])].join("\n") : String(e);
@@ -58,7 +58,7 @@ const WAITING = "comment DM waiting to retry";
 // Instagram's wording when it's refusing new conversations (see comments.ts): reads as broken, so say what it means.
 const CAPPED = "Instagram is limiting new conversations for now. These retry by themselves once it eases off, and each commenter gets a public reply asking them to DM the keyword.";
 
-export async function recentProblems(d1: D1Database, since: number): Promise<Problem[]> {
+export async function latestProblems(d1: D1Database, since: number): Promise<Problem[]> {
   const { results } = await d1
     .prepare(
       `SELECT kind, COUNT(*) n, MAX(created_at) last_at, (SELECT detail FROM errors x WHERE x.kind = e.kind ORDER BY id DESC LIMIT 1) detail
@@ -87,8 +87,8 @@ export async function recentProblems(d1: D1Database, since: number): Promise<Pro
 // with it off they're waiting on the owner. Threads switched on one at a time (ai_on) count as "on" either way.
 export async function waitingLeads(env: Env, now: number): Promise<{ broken: number; offWaiting: number }> {
   const aiOn = env.AUTOPILOT === "true";
-  const shouldDraft = await db.leadsNeedingDraft(env.DB, now, WAITING_MS, !aiOn);
-  const all = aiOn ? shouldDraft : await db.leadsNeedingDraft(env.DB, now, WAITING_MS, false);
+  const shouldDraft = await db.leadsAwaitingDraft(env.DB, now, WAITING_MS, !aiOn);
+  const all = aiOn ? shouldDraft : await db.leadsAwaitingDraft(env.DB, now, WAITING_MS, false);
   return { broken: shouldDraft.length, offWaiting: all.length - shouldDraft.length };
 }
 
@@ -112,9 +112,9 @@ export async function cronStep(env: Env, name: string, now: number, run: () => P
 }
 
 // Cron: sends failing, comment DMs backing up, the webhook gone quiet.
-export async function checkHealth(env: Env, now: number): Promise<void> {
-  if (metaHeld(now)) {
-    const until = new Date(metaHeldUntil()).toISOString().slice(11, 16);
+export async function runHealthCheck(env: Env, now: number): Promise<void> {
+  if (metaPaused(now)) {
+    const until = new Date(metaPausedUntil()).toISOString().slice(11, 16);
     await alert(env, "meta-limit", "Meta's rate limit", `Instagram answered "request limit reached". freeChat holds its calls until ${until} UTC; comment DMs and automation messages wait and go out after.`, now);
   }
   const since = now - 15 * MIN;
@@ -163,7 +163,7 @@ export async function checkHealth(env: Env, now: number): Promise<void> {
     `SELECT (SELECT COUNT(*) FROM flow_runs WHERE status = 'scheduled' AND run_at < ?1 AND (?2 = 0 OR node_id NOT LIKE 'rl:%')) overdue,
             (SELECT COUNT(*) FROM flow_sends WHERE status = 'sending' AND created_at < ?1) sending`,
   )
-    .bind(now - 10 * MIN, metaHeld(now) ? 1 : 0)
+    .bind(now - 10 * MIN, metaPaused(now) ? 1 : 0)
     .first<{ overdue: number; sending: number }>();
   if ((flows?.overdue ?? 0) + (flows?.sending ?? 0) > 0) {
     await alert(env, "flows", "Automations stuck", `${flows!.overdue} smart delays overdue, ${flows!.sending} flow messages stuck sending for 10+ min.`, now);

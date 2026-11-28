@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeD1 } from "./d1shim";
 import * as db from "../src/db";
-import { candidates, decideMatch, joinPath, nameScore, parseMember, recordJoin, syncJoins, type Member } from "../src/joins";
+import { candidates, decideMatch, joinPath, nameScore, parseMember, storeJoin, pullJoins, type Member } from "../src/joins";
 import type { Env } from "../src/setter";
 
 const MIN = 60_000;
@@ -19,7 +19,7 @@ const member = (over: Partial<Member> = {}): Member => ({
 });
 
 async function lead(d1: D1Database, id: string, name: string, username: string, at = T - 60 * MIN) {
-  await db.recordInbound(d1, { subscriber_id: id, username, first_name: name, text: "hey", mid: `in-${id}` }, at);
+  await db.storeInbound(d1, { subscriber_id: id, username, first_name: name, text: "hey", mid: `in-${id}` }, at);
 }
 const click = (d1: D1Database, id: string, at: number, country: string | null = null, city: string | null = null) =>
   d1.prepare(`INSERT INTO clicks (code, subscriber_id, created_at, country, city) VALUES ('c', ?1, ?2, ?3, ?4)`).bind(id, at, country, city).run();
@@ -106,10 +106,10 @@ describe("matching a join to a lead", () => {
     const env = { DB: d1, SKOOL_AUTH_TOKEN: "tok" } as unknown as Env;
     let fetches = 0;
     const fetchMembers = async (_t: string, page: number) => (fetches++, page === 1 ? [member()] : []);
-    expect(await syncJoins(env, T + 2 * MIN, fetchMembers)).toBe(1);
-    expect(await syncJoins(env, T + 5 * MIN, fetchMembers)).toBe(0); // inside 10 min: no fetch
+    expect(await pullJoins(env, T + 2 * MIN, fetchMembers)).toBe(1);
+    expect(await pullJoins(env, T + 5 * MIN, fetchMembers)).toBe(0); // inside 10 min: no fetch
     expect(fetches).toBe(2); // page 1, then an empty page 2 ends the walk
-    expect(await syncJoins(env, T + 13 * MIN, fetchMembers)).toBe(0); // already recorded
+    expect(await pullJoins(env, T + 13 * MIN, fetchMembers)).toBe(0); // already recorded
     const row = await d1.prepare(`SELECT subscriber_id, confidence FROM joins`).first();
     expect(row).toEqual({ subscriber_id: "a", confidence: "confirmed" });
     expect(await db.getLead(d1, "a")).toMatchObject({ stage: "joined", followup_due_at: null });
@@ -123,7 +123,7 @@ describe("matching a join to a lead", () => {
     await say(d1, "a", "lead", "haha yah bet thats nice. Im in the AI Advising world lol", T + 5 * MIN);
     await say(d1, "a", "lead", "It's going well, just recently bought it for my portfolio", T + 6 * MIN);
     expect(decideMatch(await candidates(d1, member({ member_id: "x", first: "Luca", last: "De Santis" })))).toMatchObject({ confidence: "none" }); // "bought it" + link, but nothing says it's Luca
-    await recordJoin(d1, member({ member_id: "x", first: "Tyler", last: "Swift" }), decideMatch(await candidates(d1, member({ member_id: "x", first: "Tyler", last: "Swift" }))), T);
+    await storeJoin(d1, member({ member_id: "x", first: "Tyler", last: "Swift" }), decideMatch(await candidates(d1, member({ member_id: "x", first: "Tyler", last: "Swift" }))), T);
     expect(decideMatch(await candidates(d1, member({ member_id: "y", first: "Jan", last: "Pedersen", joined_at: T + MIN })))).toMatchObject({ subscriber_id: null, confidence: "none" });
     const d2 = makeD1();
     await lead(d2, "b", "Tyler", "swiftvisionsystems");
@@ -140,8 +140,8 @@ describe("matching a join to a lead", () => {
 
   it("recording is idempotent", async () => {
     const d1 = makeD1();
-    await recordJoin(d1, member(), { subscriber_id: null, score: 0, confidence: "none", evidence: [] }, T);
-    await recordJoin(d1, member(), { subscriber_id: null, score: 0, confidence: "none", evidence: [] }, T);
+    await storeJoin(d1, member(), { subscriber_id: null, score: 0, confidence: "none", evidence: [] }, T);
+    await storeJoin(d1, member(), { subscriber_id: null, score: 0, confidence: "none", evidence: [] }, T);
     expect((await d1.prepare(`SELECT COUNT(*) n FROM joins`).first<{ n: number }>())!.n).toBe(1);
   });
 });
