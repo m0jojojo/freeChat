@@ -11,7 +11,7 @@ It's open source and runs on your own Cloudflare account through Instagram's off
 
 ![freeChat's Home page: messages, reach, reply rate and top automations](assets/screenshots/home.png)
 
-<sub>Screenshots show made-up sample data. You can open the same console on your own computer with `npm run preview`.</sub>
+<sub>All screenshots come from freeChat running live for @mojomoansbiz. Followers' names and messages in the Inbox are blurred. You can open the same console on your own computer with `npm run preview`.</sub>
 
 ## What it does
 
@@ -28,7 +28,7 @@ It's open source and runs on your own Cloudflare account through Instagram's off
 | --- | --- |
 | ![The list of automations with their runs and click-through rates](assets/screenshots/automations.png) | ![A published automation: the trigger, the message and its key metrics](assets/screenshots/automation.png) |
 
-![The Inbox: every conversation, with tags and the reply window](assets/screenshots/inbox.png)
+![The Inbox: every conversation in one list, with followers' names blurred](assets/screenshots/inbox.png)
 
 ## What you need
 
