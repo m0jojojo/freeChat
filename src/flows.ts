@@ -566,12 +566,40 @@ async function runTap(env: FlowEnv, token: string, leadId: string, send: FlowSen
   return walk(await makeRun(env, token, t, leadId, now), node, port);
 }
 
+// Instagram can deliver a button tap only as a plain DM carrying the button's title, with no messaging_postbacks
+// event (seen when the Facebook Page linked to the account wasn't shared at login). A DM that is exactly the title of
+// a next-step button or quick reply on the newest automation message this lead got (last 24h) counts as that tap.
+// onTap runs each tap once (flow_taps), so when the real postback arrives too, the flow still only continues once.
+async function tapByTitle(env: FlowEnv, token: string, leadId: string, text: string, now: number): Promise<boolean> {
+  const said = text.trim().toLowerCase();
+  if (!said || said.length > 40) return false;
+  const send = await env.DB.prepare(
+    `SELECT * FROM flow_sends WHERE subscriber_id = ?1 AND status = 'sent' AND created_at > ?2 ORDER BY id DESC LIMIT 1`,
+  )
+    .bind(leadId, now - DAY_MS)
+    .first<FlowSend & { part: number | null }>();
+  if (!send?.node_id) return false;
+  const t = await getTrigger(env.DB, send.trigger_id);
+  if (!live(t)) return false;
+  const node = (await readGraph(env.DB, t)).nodes.find((n) => n.id === send.node_id);
+  if (node?.kind !== "message") return false;
+  const data = node.data as MessageData;
+  const bubble = data.bubbles[send.part ?? 0];
+  const same = (title: string) => title.trim().toLowerCase() === said;
+  const button = bubble?.buttons.find((b) => b.url === undefined && same(b.title));
+  if (button) return onTap(env, token, leadId, `b:${send.id}:${button.id}`, now);
+  const last = (send.part ?? 0) === data.bubbles.length - 1;
+  const quick = last ? data.quick_replies.find((q) => same(q.title)) : undefined;
+  return quick ? onTap(env, token, leadId, `q:${send.id}:${quick.id}`, now) : false;
+}
+
 // Called for each new inbound DM after it's recorded. Quick-reply taps first, then keyword automations (story
 // replies try story automations, the ones pinned to that story before any-story ones, then DM ones; mentions only
 // mention ones), then the welcome message for a lead who has never messaged before.
 export async function routeInboundFlow(env: Env, token: string, ev: MetaEvent, sig: Signal | undefined, isNew: boolean, now: number): Promise<boolean> {
   if (sig?.payload && (await onTap(env, token, ev.lead_id, sig.payload, now))) return true;
   if (sig?.payload) return false; // a tap that did nothing is still not a keyword message
+  if (await tapByTitle(env, token, ev.lead_id, sig?.text ?? ev.text, now)) return true;
   if (await startTestRun(env, token, ev.lead_id, sig?.text ?? ev.text, now)) return true;
   const sources = sig?.mention ? ["mention"] : sig?.story ? ["story", "dm"] : ["dm"];
   const text = sig?.text ?? ev.text;

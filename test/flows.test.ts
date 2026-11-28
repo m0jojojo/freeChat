@@ -329,6 +329,29 @@ describe("multi-step flows", () => {
     nap.mockRestore();
   });
 
+  it("a tap that arrives only as a DM with the button's title still continues the flow, once", async () => {
+    const env = await connected();
+    await promo(env);
+    await post(env, dm("m1", { text: "whop" }));
+    expect(sends()).toHaveLength(1);
+    // No messaging_postbacks event: Instagram only sent the title as a plain DM (any case, stray spaces).
+    await post(env, dm("m2", { text: " send the link! " }));
+    expect(sends()).toHaveLength(2);
+    expect(sent()[1].attachment.payload.text).toBe("here it is");
+    // The real postback turning up afterwards doesn't run it again, and neither does the same words typed again.
+    await post(env, tap("Send the Link!", "b:1:nx"));
+    await post(env, dm("m3", { text: "Send the Link!" }));
+    expect(sends()).toHaveLength(2);
+  });
+
+  it("a DM that isn't a button title on the last automation message doesn't count as a tap", async () => {
+    const env = await connected();
+    await promo(env);
+    await post(env, dm("m1", { text: "whop" }));
+    await post(env, dm("m2", { text: "send the link pls" }));
+    expect(sends()).toHaveLength(1);
+  });
+
   it("waits for the continue tap, sends the next step, waits out the smart delay, then follows up", async () => {
     const env = await connected();
     await promo(env);
